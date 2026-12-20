@@ -548,13 +548,33 @@ tracked by the `_cold_retained_{files,bytes}` gauges (§13).
 
 The in-task wait is in-process: a **compactor restart mid-window** leaves the
 inputs as orphans (storage only, no data loss — same class as the existing
-delete-grace leak). **Cold-GC** (`--cold-gc-enabled`) is the durable cleanup: at
-inventory-checkpoint time it lists gen1 objects and deletes any that are (1) a
-gen1 path, (2) physically older than the window by object `last_modified` (beyond
-every querier's re-list window), and (3) absent from the freshly-built live set —
-three independent guards (`cold_gc_should_delete`), recomputed from object-store
-truth each checkpoint, bounded by `--cold-gc-max-deletes-per-run`. It does **not**
-delete not-yet-cold files (that would reintroduce the phantom/silent-gap risk).
+delete-grace leak). **Cold-GC** (`--cold-gc-enabled`) is the durable cleanup, and
+with a window > 0 it is the only deleter: `publish_compaction` leaves the inputs
+of every job to it. The sweep (`cold_gc_sweep`) runs by the clock, once in the
+time of 10 compaction cycles (5 min at `--compaction-interval=30s`), on every
+node that compacts: with or without a shared inventory (a node in mode `all` has
+none) and with or without jobs in that time. One sweep deletes at most
+`--cold-gc-max-deletes-per-run` objects. It does **not** delete not-yet-cold
+files (that would reintroduce the phantom/silent-gap risk).
+
+- **gen1 objects**: it lists them and deletes any that are (1) a gen1 path,
+  (2) physically older than the window by object `last_modified` (beyond every
+  querier's re-list window), and (3) absent from the live set of the node —
+  three independent guards (`cold_gc_should_delete`), recomputed from
+  object-store truth each sweep.
+- **Compacted objects** (gen2 and above, `cold_gc_compacted`): "absent from the
+  live set" is not enough for a file that holds weeks of data; a node that did
+  not load one manifest would delete live data. A compacted file is deleted only
+  when a compaction manifest of the node names it in `removed_files` and that
+  manifest was published longer ago than the window. So the window counts from
+  the time the file was replaced, not from the time it was written. The sweep
+  reads the manifests in the order of their ids and keeps the last finished
+  manifest in `{node}/cold-gc/compacted-cursor`, so each manifest is read once,
+  also over a restart. The first sweep after an upgrade reads all old manifests,
+  2000 a sweep, and deletes what earlier versions left: before this, replaced
+  compacted files were never deleted while cold-GC was on, and in mode `all`
+  nothing was deleted. An output of a job that failed before it published has no
+  manifest and stays.
 
 ---
 
@@ -752,7 +772,7 @@ Extension flags added/changed by this fork (defaults in parentheses):
 | `--compaction-merge-overlaps-after` | `INFLUXDB3_COMPACTION_MERGE_OVERLAPS_AFTER` | (unset) | compactor | merge files of a table that overlap in time into files that do not, once the set of overlapping files did not change for this long; output is one file per window of the highest generation in the set. Queries deduplicate overlapping files together on one thread, so this makes wide queries faster. The first run rewrites every file that overlaps another one. Unset = off |
 | `--compaction-rewrite-files-before` | `INFLUXDB3_COMPACTION_REWRITE_FILES_BEFORE` | (unset) | compactor | write every compacted file again that a compaction wrote before this time (RFC 3339), once. Versions before `extended-3.12.3-3` could put two rows for one key into a compacted file, and a query that reads only that file returns both. The rewrite deduplicates the file and writes one file per window of its generation. Set it to the time at which the first version with this flag started and keep it. A few files per cycle, so new files are still compacted in between. Unset = off |
 | `--keep-generations-trailing-window` | `INFLUXDB3_KEEP_GENERATIONS_TRAILING_WINDOW` | `0s` | compactor | **cold-gate**: keep superseded gen{N-1} objects this long *after the compaction publishes* before deleting, so a querier re-listing a still-foldable gen1 still resolves (§9). `0s` = eager delete. Size ≥ the WAL re-fold window. |
-| `--cold-gc-enabled` | `INFLUXDB3_COLD_GC_ENABLED` | `false` | compactor | durable sweep of superseded gen1 that leaked past the cold-gate (e.g. compactor restart); requires the window > 0 (§9) |
+| `--cold-gc-enabled` | `INFLUXDB3_COLD_GC_ENABLED` | `false` | compactor, all | durable sweep that deletes what compaction replaced (gen1 and compacted files); with the window > 0 it is the only deleter; requires the window > 0 (§9) |
 | `--cold-gc-max-deletes-per-run` | `INFLUXDB3_COLD_GC_MAX_DELETES_PER_RUN` | `5000` | compactor | bound per cold-GC sweep |
 | `--exec-spill-enabled` | `INFLUXDB3_EXEC_SPILL_ENABLED` | `false` | querier | DataFusion disk spill to the OS temp dir; converts a query-OOM into a slower spilling query (§12) |
 | `--exec-spill-dir` | `INFLUXDB3_EXEC_SPILL_DIR` | (unset) | querier | spill to this dir instead of OS temp; **must exist and be writable** by the process (else startup fails) — implies enabled (§12) |

@@ -222,6 +222,7 @@ async fn writes_for_one_key_are_one_row() {
     a_merge_waits_and_a_late_file_does_not_start_the_wait_again().await;
     a_compacted_file_of_an_old_version_is_written_again().await;
     manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publication().await;
+    the_cold_gc_deletes_replaced_files_after_the_window().await;
 }
 
 /// A row in the buffer and a row in a parquet file for one primary key are one
@@ -918,5 +919,140 @@ async fn manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publicatio
     assert!(
         manifests[0].1 < manifests[1].1,
         "the manifest that was published later has the lower id: {manifests:?}"
+    );
+}
+
+/// The cold GC deletes the files that compaction replaced: gen1 files and
+/// compacted files. A replaced file stays for the trailing window, also when
+/// the compactor starts again in that time. This compactor has no shared
+/// inventory, like a node in mode `all`.
+async fn the_cold_gc_deletes_replaced_files_after_the_window() {
+    let TestEnv {
+        object_store,
+        catalog,
+        persister,
+        executor,
+        write_buffer,
+        ..
+    } = setup().await;
+    let db_id = catalog.db_name_to_id(DB).unwrap();
+
+    let window = Duration::from_secs(3);
+    // The cold GC compares the time of the objects in the store with its
+    // clock, so this compactor has the clock of the system. All windows of
+    // the rows are then over.
+    let new_service = || {
+        CompactionService::new(
+            CompactionConfig {
+                cold_gc_enabled: true,
+                keep_generations_trailing_window: window,
+                ..merge_config(Duration::ZERO)
+            },
+            Arc::clone(&catalog),
+            Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+            Arc::clone(&persister),
+            Arc::clone(&executor),
+            Arc::clone(&object_store),
+            Arc::new(iox_time::SystemProvider::new()) as Arc<dyn iox_time::TimeProvider>,
+            ShutdownManager::new_testing().register("test"),
+            Arc::new(Registry::new()),
+        )
+    };
+    let compaction_service = new_service();
+    let files = || {
+        let table_id = catalog
+            .db_schema(DB)
+            .unwrap()
+            .table_definition(TABLE)
+            .unwrap()
+            .table_id;
+        let mut files = write_buffer.persisted_files().get_files(db_id, table_id);
+        files.sort_by_key(|f| f.min_time);
+        files
+    };
+    let exists = |path: String| {
+        let object_store = Arc::clone(&object_store);
+        async move {
+            object_store
+                .head(&object_store::path::Path::from(path))
+                .await
+                .is_ok()
+        }
+    };
+
+    // Two gen2 files, for the windows [0, 100) and [100, 200). Their four gen1
+    // inputs are replaced.
+    for ts in [20, 40, 130, 160, 350] {
+        write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
+    }
+    let mut replaced: Vec<String> = files()
+        .iter()
+        .filter(|f| f.max_time <= 160)
+        .map(|f| f.path.to_string())
+        .collect();
+    assert_eq!(replaced.len(), 4);
+    assert_eq!(compact(&compaction_service).await, 2);
+    assert_eq!(files().len(), 3);
+
+    // A late file overlaps the second gen2 file: a merge job replaces both.
+    let second_gen2 = files()[1].path.to_string();
+    assert!(second_gen2.contains("/gen2/"));
+    write_and_snapshot(
+        &write_buffer,
+        &format!("{TABLE} a=2i 160\n{TABLE} a=2i 240"),
+    )
+    .await;
+    replaced.extend(
+        files()
+            .iter()
+            .filter(|f| f.min_time == 160)
+            .map(|f| f.path.to_string()),
+    );
+    replaced.push(second_gen2.clone());
+    assert_eq!(replaced.len(), 6);
+    assert_eq!(compact(&compaction_service).await, 1);
+    assert!(files().iter().all(|f| f.path.as_ref() != second_gen2));
+
+    // The jobs do not delete their inputs; that is the work of the cold GC.
+    // Inside the window it deletes nothing.
+    assert_eq!(compaction_service.cold_gc_sweep().await, 0);
+    for path in &replaced {
+        assert!(
+            exists(path.clone()).await,
+            "deleted inside the window: {path}"
+        );
+    }
+
+    // A compactor that starts inside the window deletes nothing too.
+    drop(compaction_service);
+    let compaction_service = new_service();
+    assert_eq!(compaction_service.cold_gc_sweep().await, 0);
+    assert!(exists(second_gen2.clone()).await);
+
+    // After the window: the five gen1 files and the gen2 file are deleted.
+    tokio::time::sleep(window + Duration::from_millis(500)).await;
+    assert_eq!(compaction_service.cold_gc_sweep().await, 6);
+    for path in &replaced {
+        assert!(!exists(path.clone()).await, "not deleted: {path}");
+    }
+    for file in files() {
+        assert!(
+            exists(file.path.to_string()).await,
+            "a live file is deleted: {}",
+            file.path
+        );
+    }
+    let batch = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(batch.num_rows(), 6);
+    assert_eq!(a_at(&batch, 160), Some(2));
+
+    // Nothing is left to delete, and the cursor for the manifests is written.
+    assert_eq!(compaction_service.cold_gc_sweep().await, 0);
+    assert!(
+        exists(format!(
+            "{}/cold-gc/compacted-cursor",
+            persister.node_identifier_prefix()
+        ))
+        .await
     );
 }
