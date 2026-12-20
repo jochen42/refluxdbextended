@@ -1,4 +1,5 @@
-//! End-to-end test for the publication of compaction manifests.
+//! End-to-end tests for the publication of compaction manifests and for the
+//! deletion of the files that compaction replaced.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use influxdb3_write::compaction::{CompactionConfig, CompactionService};
 use influxdb3_write::paths::CompactionInfoFilePath;
 use influxdb3_write::persister::Persister;
 use influxdb3_write::write_buffer::{WriteBufferImpl, WriteBufferImplArgs};
-use influxdb3_write::{Bufferer, Precision, WriteBuffer};
+use influxdb3_write::{Bufferer, ParquetFile, Precision, WriteBuffer};
 use iox_query::exec::Executor;
 use iox_time::MockProvider;
 use metric::Registry;
@@ -197,6 +198,10 @@ impl ObjectStore for GatedStore {
     }
 }
 
+async fn setup() -> TestEnv {
+    setup_with(Arc::new(InMemory::new())).await
+}
+
 async fn setup_with(object_store: Arc<dyn ObjectStore>) -> TestEnv {
     let time_provider: Arc<dyn iox_time::TimeProvider> =
         Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(0)));
@@ -327,12 +332,31 @@ fn service(
     )
 }
 
+fn files(env: &TestEnv, table: &str) -> Vec<ParquetFile> {
+    let db_id = env.catalog.db_name_to_id(DB).unwrap();
+    let table_id = env
+        .catalog
+        .db_schema(DB)
+        .unwrap()
+        .table_definition(table)
+        .unwrap()
+        .table_id;
+    env.write_buffer
+        .persisted_files()
+        .get_files(db_id, table_id)
+}
+
+async fn exists(env: &TestEnv, path: &str) -> bool {
+    env.object_store.head(&ObjPath::from(path)).await.is_ok()
+}
+
 /// The cases run in one test, one after the other: `Executor::new_testing`
 /// shares one executor in the process, and that executor does its IO on the
 /// runtime of the test that made it.
 #[tokio::test]
 async fn manifests_and_replaced_files() {
     manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publication().await;
+    the_cold_gc_deletes_replaced_files_after_the_window().await;
 }
 
 /// Two jobs run at the same time. The output file of the first job is made,
@@ -388,5 +412,114 @@ async fn manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publicatio
     assert!(
         manifests[0].1 < manifests[1].1,
         "the manifest that was published later has the lower id: {manifests:?}"
+    );
+}
+
+/// The cold GC deletes the files that compaction replaced: gen1 files and
+/// compacted files. A replaced file stays for the trailing window, also when
+/// the compactor starts again in that time. This compactor has no shared
+/// inventory, like a node in mode `all`.
+async fn the_cold_gc_deletes_replaced_files_after_the_window() {
+    let env = setup().await;
+    let window = Duration::from_secs(3);
+    // The cold GC compares the time of the objects in the store with its
+    // clock, so this compactor has the clock of the system.
+    let new_service = || {
+        service(
+            &env,
+            CompactionConfig {
+                cold_gc_enabled: true,
+                keep_generations_trailing_window: window,
+                ..config()
+            },
+            Arc::new(iox_time::SystemProvider::new()),
+        )
+    };
+    let compaction_service = new_service();
+    let compact = || async {
+        let jobs = compaction_service.identify_compaction_jobs().await.unwrap();
+        let n = jobs.len();
+        for job in jobs {
+            compaction_service
+                .execute_compaction_job(job)
+                .await
+                .unwrap();
+        }
+        n
+    };
+    let table = "t";
+
+    // Two rounds of three gen1 files: each round becomes one gen2 file.
+    let mut replaced: Vec<String> = Vec::new();
+    for round in [10, 110] {
+        for ts in [round, round + 10, round + 20] {
+            write_and_snapshot(&env.write_buffer, &format!("{table} a=1i {ts}")).await;
+        }
+        let gen1: Vec<String> = files(&env, table)
+            .iter()
+            .filter(|f| !f.path.contains("/gen"))
+            .map(|f| f.path.to_string())
+            .collect();
+        assert_eq!(gen1.len(), 3);
+        replaced.extend(gen1);
+        assert_eq!(compact().await, 1);
+        assert_eq!(files(&env, table).len(), round / 100 + 1);
+    }
+    // The two gen2 files become one gen3 file.
+    let gen2: Vec<String> = files(&env, table)
+        .iter()
+        .map(|f| f.path.to_string())
+        .collect();
+    assert_eq!(gen2.len(), 2);
+    assert!(gen2.iter().all(|p| p.contains("/gen2/")));
+    assert_eq!(compact().await, 1);
+    let live = files(&env, table);
+    assert_eq!(live.len(), 1);
+    assert!(live[0].path.contains("/gen3/"));
+    assert_eq!(live[0].row_count, 6);
+    replaced.extend(gen2.clone());
+    assert_eq!(replaced.len(), 8);
+
+    // The jobs do not delete their inputs; that is the work of the cold GC.
+    // Inside the window it deletes nothing.
+    assert_eq!(compaction_service.cold_gc_sweep().await, 0);
+    for path in &replaced {
+        assert!(
+            exists(&env, path).await,
+            "deleted inside the window: {path}"
+        );
+    }
+
+    // A compactor that starts inside the window deletes nothing too.
+    let compaction_service = new_service();
+    assert_eq!(compaction_service.cold_gc_sweep().await, 0);
+    for path in &gen2 {
+        assert!(exists(&env, path).await);
+    }
+
+    // After the window: the six gen1 files and the two gen2 files are deleted.
+    tokio::time::sleep(window + Duration::from_millis(500)).await;
+    assert_eq!(compaction_service.cold_gc_sweep().await, 8);
+    for path in &replaced {
+        assert!(!exists(&env, path).await, "not deleted: {path}");
+    }
+    let live = files(&env, table);
+    assert_eq!(live.len(), 1);
+    assert!(
+        exists(&env, live[0].path.as_ref()).await,
+        "the live file is deleted"
+    );
+
+    // Nothing is left to delete, and the cursor for the manifests is written.
+    assert_eq!(compaction_service.cold_gc_sweep().await, 0);
+    assert!(
+        exists(
+            &env,
+            &format!(
+                "{}/cold-gc/compacted-cursor",
+                env.persister.node_identifier_prefix()
+            )
+        )
+        .await
     );
 }

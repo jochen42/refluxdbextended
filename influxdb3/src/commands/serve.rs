@@ -592,13 +592,16 @@ pub struct Config {
     )]
     pub keep_generations_trailing_window: humantime::Duration,
 
-    /// Enable cold-GC: a bounded sweep at inventory-checkpoint time that deletes
-    /// superseded gen1 objects which leaked past the in-task cold-gate (e.g. a
-    /// compactor restart killed the delete task before its window elapsed).
-    /// Default off. An object is deleted only if it is absent from the compactor's
+    /// Enable cold-GC: a bounded sweep, every few compaction cycles, that deletes
+    /// the objects that compaction replaced. With this option and a window > 0
+    /// the compaction jobs do not delete their inputs themselves; the sweep does.
+    /// It runs on every node that compacts, also in mode `all`. Default off.
+    /// A gen1 object is deleted only if it is absent from the compactor's
     /// live file set AND physically older than
     /// `--keep-generations-trailing-window` (so beyond every querier's WAL
-    /// re-list window) — never a live or hot file. Requires the window > 0.
+    /// re-list window) — never a live or hot file. A compacted object (gen2 and
+    /// above) is deleted only if a compaction manifest of this node names it as
+    /// replaced AND that manifest is older than the window. Requires the window > 0.
     #[clap(
         long = "cold-gc-enabled",
         env = "INFLUXDB3_COLD_GC_ENABLED",
@@ -607,7 +610,7 @@ pub struct Config {
     )]
     pub cold_gc_enabled: bool,
 
-    /// Maximum gen1 objects cold-GC deletes per sweep, bounding object-store load.
+    /// Maximum objects cold-GC deletes per sweep, bounding object-store load.
     #[clap(
         long = "cold-gc-max-deletes-per-run",
         env = "INFLUXDB3_COLD_GC_MAX_DELETES_PER_RUN",
