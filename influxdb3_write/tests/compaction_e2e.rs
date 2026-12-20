@@ -150,6 +150,9 @@ async fn compaction_publishes_and_replaces_files() {
             // Off for the test — no inventory wired.
             checkpoint_every_n_cycles: 0,
             claim_ttl: Duration::from_secs(60),
+            gen1_open_chunk_grace: None,
+            merge_overlaps_after: None,
+            rewrite_compacted_before: None,
         },
         Arc::clone(&catalog),
         write_buffer.clone() as Arc<dyn WriteBuffer>,

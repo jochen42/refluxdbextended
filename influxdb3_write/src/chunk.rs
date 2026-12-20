@@ -88,6 +88,11 @@ pub struct ParquetChunk {
     pub id: ChunkId,
     pub chunk_order: ChunkOrder,
     pub parquet_exec: DataSourceExecInput,
+    /// The file can hold more than one row for a key. A file that the writer
+    /// persisted or that a compaction wrote holds one row for each key; a file
+    /// from a compaction of a version with the partition id defect may not
+    /// (see `CompactionConfig::rewrite_compacted_before`).
+    pub may_contain_pk_duplicates: bool,
 }
 
 impl QueryChunk for ParquetChunk {
@@ -112,7 +117,7 @@ impl QueryChunk for ParquetChunk {
     }
 
     fn may_contain_pk_duplicates(&self) -> bool {
-        false
+        self.may_contain_pk_duplicates
     }
 
     fn data(&self) -> QueryChunkData {

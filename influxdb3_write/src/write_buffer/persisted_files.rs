@@ -24,10 +24,23 @@ pub fn sort_by_min_time_desc(files: &mut [ParquetFile]) {
     files.sort_by_key(|f| std::cmp::Reverse(f.min_time));
 }
 
-/// Put gen1 files in the order they were persisted. The query path assigns chunk order in this
-/// order, so a later file wins deduplication over an earlier one with the same chunk time.
+/// Put files in the order in which their rows were written, as far as the files tell it. The
+/// query path and the compaction assign chunk order in this order, so of two files with a row
+/// for one key the later file wins deduplication.
+///
+/// Compacted files come first, then gen1 files, each in the order of their ids. A gen1 file
+/// that overlaps a compacted file was persisted after the files that the compaction took, also
+/// when the compaction got its id later: the compactor takes all overlapping files that it
+/// sees. The id alone does not tell this, because a compaction that runs while the writer
+/// persists gets the higher id for the older rows.
 pub fn sort_by_persist_order(files: &mut [ParquetFile]) {
-    files.sort_by_key(|f| f.id);
+    files.sort_by_key(|f| (!is_compacted(f), f.id));
+}
+
+/// A file that a compaction wrote. Its path has a generation directory; the path of a file
+/// that the writer persisted has none.
+fn is_compacted(file: &ParquetFile) -> bool {
+    file.path.contains("/gen")
 }
 
 /// Totals for the files taken out of a table's file list by [`remove_files_by_id`].

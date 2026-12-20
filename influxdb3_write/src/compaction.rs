@@ -1,7 +1,7 @@
 use crate::leases::Lease;
 use crate::persister::Persister;
 use crate::shared_inventory::SharedInventory;
-use crate::write_buffer::persisted_files::PersistedFiles;
+use crate::write_buffer::persisted_files::{PersistedFiles, sort_by_persist_order};
 use crate::{DatabaseTables, ParquetFile, ParquetFileId, PersistedSnapshot, WriteBuffer};
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -73,6 +73,36 @@ pub struct CompactionConfig {
     /// claim left by a crashed compactor older than this can be taken over.
     /// Should exceed the longest expected single-job compaction time.
     pub claim_ttl: Duration,
+    /// Leave the gen1 files of a table's newest gen1 chunk alone while the
+    /// chunk can still receive rows: until a later chunk has files, or until
+    /// the chunk's files did not change for this long. A snapshot can cut
+    /// between two writes for one row (the fields of a row arrive in more
+    /// than one write), so the files of a chunk that still receives rows
+    /// overlap in time with files that come later. A compaction that takes
+    /// only a part of them writes a file that overlaps a later file, and
+    /// every query has to deduplicate the two together. Set this above the
+    /// longest time between two snapshots. `None` takes every gen1 file at
+    /// once.
+    pub gen1_open_chunk_grace: Option<Duration>,
+    /// Merge the files of a table that overlap in time into files that do not,
+    /// once the set of overlapping files did not change for this long. Such
+    /// files come from compactions before the jobs kept overlapping files
+    /// together, from rows that arrive after their gen1 chunk was compacted,
+    /// and from a backlog that was cut by file count. Queries have to
+    /// deduplicate them together until they are merged. The wait keeps a
+    /// stream of late rows from rewriting the same large file again and again.
+    /// `None` leaves such files alone.
+    pub merge_overlaps_after: Option<Duration>,
+    /// Write every compacted file again that a compaction wrote before this
+    /// time, once. Versions before extended-3.12.3-3 could put two rows for
+    /// one key into a compacted file (the fields of one row, written in two
+    /// requests, or an old and a new value). A query that reads only such a
+    /// file returns both rows. The rewrite deduplicates the file, together
+    /// with the files that overlap it, and writes one file for each window of
+    /// its generation. Set it to the time at which the first version with
+    /// this option started; a time after the start of the process counts as
+    /// the start of the process. `None`: no file is written again.
+    pub rewrite_compacted_before: Option<iox_time::Time>,
 }
 
 /// Tuning for convergence-gated deletion.
@@ -104,6 +134,9 @@ impl Default for CompactionConfig {
             consumer_convergence: None,
             checkpoint_every_n_cycles: 10,
             claim_ttl: Duration::from_secs(30 * 60), // 30 minutes
+            gen1_open_chunk_grace: None,
+            merge_overlaps_after: None,
+            rewrite_compacted_before: None,
         }
     }
 }
@@ -120,6 +153,10 @@ pub struct CompactionJob {
     pub files: Vec<ParquetFile>,
     pub schema: Schema,
     pub sort_key: SortKey,
+    /// Write one file for each window of the target generation that has rows,
+    /// and not one file for the whole job. Set for a merge of overlapping
+    /// files, where the files can cover many windows.
+    pub split_by_target_window: bool,
 }
 
 /// Result of a compaction operation
@@ -293,7 +330,16 @@ pub struct CompactionService {
     /// marks of the checkpoint we write. `None` leaves the marks empty (loaders
     /// then replay the full manifest history on top of `merged_snapshot`).
     inventory_watermarks: Option<crate::inventory_poller::SharedInventoryWatermarks>,
+    /// The groups of overlapping files that wait for a merge, with the time
+    /// each group was first seen in its present form.
+    merge_candidates: parking_lot::Mutex<HashMap<MergeGroupKey, iox_time::Time>>,
+    /// The newest gen1 chunk of each table, as it was last seen.
+    open_chunks: parking_lot::Mutex<HashMap<(DbId, TableId), OpenChunk>>,
 }
+
+/// A group of overlapping files of one table: the ids of its compacted files,
+/// sorted.
+type MergeGroupKey = (DbId, TableId, Vec<ParquetFileId>);
 
 impl CompactionService {
     #[allow(clippy::too_many_arguments)]
@@ -308,6 +354,13 @@ impl CompactionService {
         shutdown_token: influxdb3_shutdown::ShutdownToken,
         metric_registry: Arc<metric::Registry>,
     ) -> Self {
+        // A file that this process writes is never one to write again, also
+        // when the configured time is in the future.
+        let mut config = config;
+        let started = time_provider.now();
+        config.rewrite_compacted_before = config
+            .rewrite_compacted_before
+            .map(|before| before.min(started));
         Self {
             config,
             catalog,
@@ -318,6 +371,8 @@ impl CompactionService {
             lease: None,
             shared_inventory: None,
             cycle_count: std::sync::atomic::AtomicU64::new(0),
+            merge_candidates: parking_lot::Mutex::new(HashMap::new()),
+            open_chunks: parking_lot::Mutex::new(HashMap::new()),
             time_provider,
             shutdown_token,
             metrics: CompactionMetrics::new(&metric_registry),
@@ -726,6 +781,13 @@ impl CompactionService {
     /// Identify files that need compaction
     pub async fn identify_compaction_jobs(&self) -> Result<Vec<CompactionJob>> {
         let mut jobs = Vec::new();
+        // The groups of overlapping files found in this cycle. A group that is
+        // not found again is forgotten.
+        let mut merge_groups_seen: Vec<MergeGroupKey> = Vec::new();
+        // A cycle runs all its jobs before the next one looks for jobs. So a
+        // cycle takes only a few of the files to write again, and the
+        // compaction of new files goes on between them.
+        let mut rewrites_left = self.config.max_concurrent_compactions.max(1);
 
         // Get all databases and tables
         let databases = self.catalog.list_db_schema();
@@ -744,19 +806,64 @@ impl CompactionService {
                 let files = self
                     .write_buffer
                     .parquet_files(db_schema.id, table_def.table_id);
-                if files.len() < self.config.min_files_for_compaction {
-                    continue;
-                }
 
-                // Group files by generation level and check for compaction opportunities
+                // The files by generation, without the gen1 files of a chunk
+                // that can still receive rows.
                 let mut files_by_generation: BTreeMap<u8, Vec<ParquetFile>> = BTreeMap::new();
-
                 for file in files {
                     let generation = self.get_file_generation(&file)?;
                     files_by_generation
                         .entry(generation)
                         .or_default()
                         .push(file);
+                }
+                let gen1 = files_by_generation.remove(&1).unwrap_or_default();
+                let gen1 = self.closed_gen1_files(db_schema.id, table_def.table_id, &gen1);
+                if !gen1.is_empty() {
+                    files_by_generation.insert(1, gen1);
+                }
+
+                // Files that overlap in time are merged before anything else.
+                // The table's other files wait for the next cycle, so that no
+                // file is in two jobs.
+                if self.config.merge_overlaps_after.is_some()
+                    || self.config.rewrite_compacted_before.is_some()
+                {
+                    let merges = self.merge_groups(
+                        db_schema.id,
+                        table_def.table_id,
+                        &files_by_generation,
+                        &mut rewrites_left,
+                    );
+                    // A group that waits for its merge stays as it is. A
+                    // compaction of one of its files to the next generation
+                    // would give that file a new id, and the id decides which
+                    // of two overlapping compacted files holds the later write.
+                    for files in files_by_generation.values_mut() {
+                        files.retain(|f| !merges.waiting.contains(&f.id));
+                    }
+                    merge_groups_seen.extend(merges.seen);
+                    if !merges.ready.is_empty() {
+                        for group in merges.ready {
+                            jobs.push(CompactionJob {
+                                database_id: db_schema.id,
+                                database_name: Arc::clone(&db_schema.name),
+                                table_id: table_def.table_id,
+                                table_name: Arc::clone(&table_def.table_name),
+                                source_generation: group.lowest_generation,
+                                target_generation: group.highest_generation,
+                                files: group.files,
+                                schema: table_def.schema.clone(),
+                                sort_key: table_def.sort_key.clone(),
+                                split_by_target_window: group.split_by_target_window,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                let table_files: usize = files_by_generation.values().map(Vec::len).sum();
+                if table_files < self.config.min_files_for_compaction {
+                    continue;
                 }
 
                 // Check each generation level for compaction opportunities
@@ -786,6 +893,7 @@ impl CompactionService {
                                         files: chunk,
                                         schema: table_def.schema.clone(),
                                         sort_key: table_def.sort_key.clone(),
+                                        split_by_target_window: false,
                                     });
                                 }
                             }
@@ -795,7 +903,143 @@ impl CompactionService {
             }
         }
 
+        let seen: std::collections::HashSet<MergeGroupKey> =
+            merge_groups_seen.into_iter().collect();
+        self.merge_candidates
+            .lock()
+            .retain(|group, _| seen.contains(group));
+
         Ok(jobs)
+    }
+
+    /// The gen1 files of a table that a compaction can take now (see
+    /// [`CompactionConfig::gen1_open_chunk_grace`]).
+    fn closed_gen1_files(
+        &self,
+        db_id: DbId,
+        table_id: TableId,
+        gen1_files: &[ParquetFile],
+    ) -> Vec<ParquetFile> {
+        let Some(grace) = self.config.gen1_open_chunk_grace else {
+            return gen1_files.to_vec();
+        };
+        let mut open_chunks = self.open_chunks.lock();
+        let mut seen = open_chunks.remove(&(db_id, table_id));
+        let closed =
+            without_open_gen1_chunk(gen1_files, grace, self.time_provider.now(), &mut seen);
+        if let Some(seen) = seen {
+            open_chunks.insert((db_id, table_id), seen);
+        }
+        closed
+    }
+
+    /// A compacted file from before [`CompactionConfig::rewrite_compacted_before`].
+    fn is_from_before_the_rewrite_time(&self, file: &ParquetFile) -> bool {
+        let Some(before) = self.config.rewrite_compacted_before else {
+            return false;
+        };
+        compacted_at_millis(&file.path).is_some_and(|at| at < before.timestamp_millis())
+    }
+
+    /// The groups of a table's files that a job should write again as files
+    /// that do not overlap:
+    ///
+    /// - with [`CompactionConfig::merge_overlaps_after`], a group of files that
+    ///   overlap in time and that has a compacted file in it. A group of gen1
+    ///   files alone is left to the compaction to gen2. The group is ready
+    ///   when its compacted files overlap another file for the quiet time.
+    ///   gen1 files that join the group in that time do not start the wait
+    ///   again: a table that gets a late row every few minutes would never be
+    ///   merged. So a group is rewritten once in the quiet time at most.
+    /// - with [`CompactionConfig::rewrite_compacted_before`], a compacted file
+    ///   from before that time, with the files that overlap it. It is ready at
+    ///   once, as long as `rewrites_left` is not zero.
+    fn merge_groups(
+        &self,
+        db_id: DbId,
+        table_id: TableId,
+        files_by_generation: &BTreeMap<u8, Vec<ParquetFile>>,
+        rewrites_left: &mut usize,
+    ) -> MergeGroups {
+        let now = self.time_provider.now();
+        let mut candidates: Vec<(u8, ParquetFile)> = files_by_generation
+            .iter()
+            .flat_map(|(generation, files)| files.iter().map(|f| (*generation, f.clone())))
+            .collect();
+        candidates.sort_by_key(|(_, f)| (f.min_time, f.max_time));
+        let generations: HashMap<ParquetFileId, u8> = candidates
+            .iter()
+            .map(|(generation, f)| (f.id, *generation))
+            .collect();
+
+        let mut out = MergeGroups::default();
+        for group in overlap_groups(candidates.into_iter().map(|(_, f)| f).collect()) {
+            let lowest = group.iter().map(|f| generations[&f.id]).min().unwrap_or(1);
+            let highest = group.iter().map(|f| generations[&f.id]).max().unwrap_or(1);
+            let rewrite = group
+                .iter()
+                .any(|f| self.is_from_before_the_rewrite_time(f));
+            let quiet = self
+                .config
+                .merge_overlaps_after
+                .filter(|_| group.len() >= 2 && highest > 1);
+            if !rewrite && quiet.is_none() {
+                continue;
+            }
+            let Some(target_duration) = self.config.generation_durations.get(&highest) else {
+                continue;
+            };
+            let windows = merge_window_count(&group, *target_duration);
+            let too_many_files = group.len() > self.config.max_files_per_run.max(1);
+            if too_many_files || (!rewrite && windows > MAX_MERGE_WINDOWS) {
+                // Too much for one job. The compaction to the next generation
+                // takes the files in parts.
+                debug!(
+                    files = group.len(),
+                    max_files = self.config.max_files_per_run,
+                    windows,
+                    "group of overlapping files is too large for a merge"
+                );
+                continue;
+            }
+            out.waiting.extend(group.iter().map(|f| f.id));
+
+            let ready = if rewrite {
+                let ready = *rewrites_left > 0;
+                *rewrites_left = rewrites_left.saturating_sub(1);
+                ready
+            } else {
+                let mut compacted: Vec<ParquetFileId> = group
+                    .iter()
+                    .filter(|f| generations[&f.id] > 1)
+                    .map(|f| f.id)
+                    .collect();
+                compacted.sort();
+                let key = (db_id, table_id, compacted);
+                let first_seen = *self
+                    .merge_candidates
+                    .lock()
+                    .entry(key.clone())
+                    .or_insert(now);
+                out.seen.push(key);
+                let waited = now
+                    .checked_duration_since(first_seen)
+                    .unwrap_or(Duration::ZERO);
+                quiet.is_some_and(|quiet| waited >= quiet)
+            };
+            if ready {
+                out.ready.push(MergeGroup {
+                    lowest_generation: lowest,
+                    highest_generation: highest,
+                    files: group,
+                    // A file of an old version can reach over more windows
+                    // than one job should write. It is then written as one
+                    // file again, as the old version wrote it.
+                    split_by_target_window: windows <= MAX_MERGE_WINDOWS,
+                });
+            }
+        }
+        out
     }
 
     /// Run a set of jobs that share one claim path sequentially under a
@@ -894,69 +1138,59 @@ impl CompactionService {
         let start_time = std::time::Instant::now();
         let total_input_size: u64 = job.files.iter().map(|f| f.size_bytes).sum();
 
-        // Build chunks and run the compaction plan.
-        let chunks = self
-            .create_chunks_from_files(&job.files, &job.schema, &job.sort_key)
-            .await?;
-        // The iox_query default `max_parquet_fanout` (40) is far below a
-        // bounded job's input count, which forces a full re-sort of every
-        // input. Raise it to the job size so the pre-sorted parquet path
-        // stays available. (The `--datafusion-max-parquet-fanout` CLI flag
-        // only reaches the HTTP query executor, not this context.)
-        let ctx = self
-            .executor
-            .new_session_config()
-            .with_config_option(
-                "iox.max_parquet_fanout",
-                &job.files.len().max(40).to_string(),
-            )
-            .build();
-
-        let logical_plan = ReorgPlanner::new()
-            .compact_plan(
-                data_types::TableId::new(0),
-                job.table_name.clone(),
-                &job.schema,
-                chunks,
-                job.sort_key.clone(),
-            )
-            .context("failed to create compaction plan")?;
-
-        let physical_plan = ctx
-            .create_physical_plan(&logical_plan)
-            .await
-            .context("failed to create physical plan")?;
-
-        let data = ctx
-            .collect(physical_plan)
-            .await
-            .context("failed to execute compaction")?;
-
-        // Write all output batches to a single compacted parquet file. We intentionally
-        // do not split by `target_duration` here — that duration controls when
-        // compaction triggers, not how the output is sliced.
-        let compaction_id = Uuid::now_v7().to_string();
-        let compacted_file = self
-            .write_compacted_file(&job, data, &compaction_id)
-            .await?;
-
-        let new_files = match compacted_file {
-            Some(file) => vec![file],
-            None => {
-                info!(
-                    "Compaction produced no rows for {}/{}; skipping publish",
-                    job.database_name, job.table_name
-                );
-                self.metrics.job_duration.record(start_time.elapsed());
-                return Ok(CompactionResult {
-                    compacted_files: vec![],
-                    deleted_files: vec![],
-                    total_size_reduction: 0,
-                    total_rows_compacted: 0,
-                });
-            }
+        // The parts of the job: one for the whole job, or one for each window
+        // of the target generation that the job's files reach into. Each part
+        // becomes one file. A part is run and written before the next starts,
+        // so memory holds the rows of one window at a time.
+        let windows: Vec<Option<(i64, i64)>> = if job.split_by_target_window {
+            let target_duration = self
+                .config
+                .generation_durations
+                .get(&job.target_generation)
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no duration configured for target generation {}",
+                        job.target_generation
+                    )
+                })?;
+            target_windows(&job.files, target_duration)
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![None]
         };
 
+        let compaction_id = Uuid::now_v7().to_string();
+        let mut new_files = Vec::with_capacity(windows.len());
+        for window in windows {
+            let data = self.run_compaction_plan(&job, window).await?;
+            // The file of a job with one output has the name of the compaction.
+            // The files of a job with one output for each window get a name of
+            // their own: two short windows can have the same directory.
+            let file_name = match window {
+                Some(_) => Uuid::now_v7().to_string(),
+                None => compaction_id.clone(),
+            };
+            if let Some(file) = self.write_compacted_file(&job, data, &file_name).await? {
+                new_files.push(file);
+            }
+        }
+
+        if new_files.is_empty() {
+            info!(
+                "Compaction produced no rows for {}/{}; skipping publish",
+                job.database_name, job.table_name
+            );
+            self.metrics.job_duration.record(start_time.elapsed());
+            return Ok(CompactionResult {
+                compacted_files: vec![],
+                deleted_files: vec![],
+                total_size_reduction: 0,
+                total_rows_compacted: 0,
+            });
+        }
         // Publish: persist the manifest, update in-memory state, then delete inputs.
         self.publish_compaction(&job, &new_files, &job.files, &compaction_id)
             .await?;
@@ -1009,6 +1243,80 @@ impl CompactionService {
         Ok(result)
     }
 
+    /// Run the compaction plan over the job's files. With a window, over the
+    /// files that reach into it, and only the rows with `start <= time < end`.
+    async fn run_compaction_plan(
+        &self,
+        job: &CompactionJob,
+        window: Option<(i64, i64)>,
+    ) -> Result<Vec<arrow::record_batch::RecordBatch>> {
+        let files: Vec<ParquetFile> = match window {
+            Some((start, end)) => job
+                .files
+                .iter()
+                .filter(|f| f.max_time >= start && f.min_time < end)
+                .cloned()
+                .collect(),
+            None => job.files.clone(),
+        };
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let chunks = self
+            .create_chunks_from_files(&files, &job.schema, &job.sort_key)
+            .await?;
+        // The iox_query default `max_parquet_fanout` (40) is far below a
+        // bounded job's input count, which forces a full re-sort of every
+        // input. Raise it to the job size so the pre-sorted parquet path
+        // stays available. (The `--datafusion-max-parquet-fanout` CLI flag
+        // only reaches the HTTP query executor, not this context.)
+        let ctx = self
+            .executor
+            .new_session_config()
+            .with_config_option("iox.max_parquet_fanout", &files.len().max(40).to_string())
+            .build();
+
+        let mut logical_plan = ReorgPlanner::new()
+            .compact_plan(
+                data_types::TableId::new(0),
+                job.table_name.clone(),
+                &job.schema,
+                chunks,
+                job.sort_key.clone(),
+            )
+            .context("failed to create compaction plan")?;
+        if let Some((start, end)) = window {
+            use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
+            use datafusion::scalar::ScalarValue;
+            let time = |nanos: i64| {
+                lit(ScalarValue::TimestampNanosecond(
+                    Some(nanos),
+                    schema::TIME_DATA_TIMEZONE(),
+                ))
+            };
+            // The filter is on a column of the primary key, so the planner
+            // moves it below the deduplication and into the file scans.
+            logical_plan = LogicalPlanBuilder::from(logical_plan)
+                .filter(
+                    col(schema::TIME_COLUMN_NAME)
+                        .gt_eq(time(start))
+                        .and(col(schema::TIME_COLUMN_NAME).lt(time(end))),
+                )
+                .and_then(|builder| builder.build())
+                .context("failed to add the window filter to the compaction plan")?;
+        }
+
+        let physical_plan = ctx
+            .create_physical_plan(&logical_plan)
+            .await
+            .context("failed to create physical plan")?;
+
+        ctx.collect(physical_plan)
+            .await
+            .context("failed to execute compaction")
+    }
+
     /// Create DataFusion chunks from parquet files
     async fn create_chunks_from_files(
         &self,
@@ -1022,11 +1330,11 @@ impl CompactionService {
         // order in persist order, as the query path does. The job's files are in
         // time order, and with that order a compaction could bring back a value
         // that a later write had replaced.
-        let mut files: Vec<&ParquetFile> = files.iter().collect();
-        files.sort_by_key(|f| f.id);
+        let mut files = files.to_vec();
+        sort_by_persist_order(&mut files);
 
-        for (i, file) in files.into_iter().enumerate() {
-            let chunk = crate::write_buffer::parquet_chunk_from_file(
+        for (i, file) in files.iter().enumerate() {
+            let mut chunk = crate::write_buffer::parquet_chunk_from_file(
                 file,
                 schema,
                 self.persister.object_store_url().clone(),
@@ -1036,6 +1344,9 @@ impl CompactionService {
                 // declaring it lets the compaction plan merge rather than re-sort.
                 (!sort_key.is_empty()).then(|| sort_key.clone()),
             );
+            // A file of an old version can hold two rows for one key. Then the
+            // plan has to deduplicate it also when no other file overlaps it.
+            chunk.may_contain_pk_duplicates = self.is_from_before_the_rewrite_time(file);
             chunks.push(Arc::new(chunk) as Arc<dyn iox_query::QueryChunk>);
         }
 
@@ -1521,15 +1832,185 @@ fn chunk_time_for_duration(min_time: i64, target_duration: Duration) -> i64 {
     }
 }
 
+/// The newest gen1 chunk of a table and its files, and since when it looks
+/// like this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenChunk {
+    chunk_time: i64,
+    files: Vec<ParquetFileId>,
+    since: iox_time::Time,
+}
+
+/// The gen1 files that a compaction can take now: all but those of the newest
+/// gen1 chunk. The files of the newest chunk follow when its set of files did
+/// not change for `grace`. A chunk that is no longer the newest has a later
+/// chunk after it and receives no more rows from the writer's present input.
+///
+/// `seen` is what the last call found for this table.
+fn without_open_gen1_chunk(
+    files: &[ParquetFile],
+    grace: Duration,
+    now: iox_time::Time,
+    seen: &mut Option<OpenChunk>,
+) -> Vec<ParquetFile> {
+    let Some(newest) = files.iter().map(|f| f.chunk_time).max() else {
+        *seen = None;
+        return Vec::new();
+    };
+    let mut newest_files: Vec<ParquetFileId> = files
+        .iter()
+        .filter(|f| f.chunk_time == newest)
+        .map(|f| f.id)
+        .collect();
+    newest_files.sort();
+
+    match seen {
+        Some(open) if open.chunk_time == newest && open.files == newest_files => {
+            let unchanged_for = now
+                .checked_duration_since(open.since)
+                .unwrap_or(Duration::ZERO);
+            if unchanged_for >= grace {
+                return files.to_vec();
+            }
+        }
+        _ => {
+            *seen = Some(OpenChunk {
+                chunk_time: newest,
+                files: newest_files,
+                since: now,
+            });
+        }
+    }
+    files
+        .iter()
+        .filter(|f| f.chunk_time != newest)
+        .cloned()
+        .collect()
+}
+
 /// Split an eligible generation's files into per-job input batches of at
 /// most `max_files` each, oldest first, so a large backlog becomes several
 /// bounded jobs instead of one DataFusion plan over thousands of files.
+///
+/// Files that overlap in time stay in one job, also through a chain of
+/// overlaps. The output of a job then overlaps no file of the generation that
+/// the job left out, and a query does not have to deduplicate the two
+/// together. Only a group of more than `max_files` overlapping files is cut by
+/// count; the next generation brings its parts together.
 fn chunk_files_for_jobs(mut files: Vec<ParquetFile>, max_files: usize) -> Vec<Vec<ParquetFile>> {
-    files.sort_by_key(|f| f.min_time);
-    files
-        .chunks(max_files.max(1))
-        .map(<[ParquetFile]>::to_vec)
+    let max_files = max_files.max(1);
+    files.sort_by_key(|f| (f.min_time, f.max_time));
+
+    let mut jobs: Vec<Vec<ParquetFile>> = Vec::new();
+    let mut job: Vec<ParquetFile> = Vec::new();
+    for group in overlap_groups(files) {
+        if job.len() + group.len() > max_files && !job.is_empty() {
+            jobs.push(std::mem::take(&mut job));
+        }
+        if group.len() > max_files {
+            jobs.extend(group.chunks(max_files).map(<[ParquetFile]>::to_vec));
+        } else {
+            job.extend(group);
+        }
+    }
+    if !job.is_empty() {
+        jobs.push(job);
+    }
+    jobs
+}
+
+/// The most windows of the target generation that one merge job writes. Each
+/// window is a plan of its own. A table with a timestamp far from all others
+/// (a wrong unit, for example) would have millions.
+const MAX_MERGE_WINDOWS: u64 = 1024;
+
+/// The number of windows of `duration` between the first and the last row of
+/// the files.
+fn merge_window_count(files: &[ParquetFile], duration: Duration) -> u64 {
+    let nanos = (duration.as_nanos().min(i64::MAX as u128) as i64).max(1);
+    let first = files.iter().map(|f| f.min_time).min().unwrap_or(0);
+    let last = files.iter().map(|f| f.max_time).max().unwrap_or(0);
+    (last.div_euclid(nanos) as i128 - first.div_euclid(nanos) as i128 + 1).max(0) as u64
+}
+
+/// What [`CompactionService::merge_groups`] found for one table.
+#[derive(Debug, Default)]
+struct MergeGroups {
+    /// Every group that waits for a merge or is ready for it, by its compacted
+    /// files.
+    seen: Vec<MergeGroupKey>,
+    /// The files of these groups.
+    waiting: std::collections::HashSet<ParquetFileId>,
+    /// The groups to merge now.
+    ready: Vec<MergeGroup>,
+}
+
+/// A group of files that one job writes again.
+#[derive(Debug)]
+struct MergeGroup {
+    lowest_generation: u8,
+    highest_generation: u8,
+    files: Vec<ParquetFile>,
+    split_by_target_window: bool,
+}
+
+/// When a compaction wrote the file at `path`, in milliseconds since the
+/// epoch. A compacted file has the id of its compaction as its name, a UUID of
+/// version 7, and that starts with the time. `None` for any other file.
+fn compacted_at_millis(path: &str) -> Option<i64> {
+    if !path.contains("/gen") {
+        return None;
+    }
+    let name = path.rsplit('/').next()?.strip_suffix(".parquet")?;
+    let id = Uuid::parse_str(name).ok()?;
+    if id.get_version_num() != 7 {
+        return None;
+    }
+    let bytes = id.as_bytes();
+    let mut millis = [0u8; 8];
+    millis[2..].copy_from_slice(&bytes[..6]);
+    Some(u64::from_be_bytes(millis) as i64)
+}
+
+/// The windows `[start, end)` of `duration` that the files reach into, in time
+/// order. A window that no file reaches into is left out.
+fn target_windows(files: &[ParquetFile], duration: Duration) -> Vec<(i64, i64)> {
+    let nanos = (duration.as_nanos().min(i64::MAX as u128) as i64).max(1);
+    let mut starts = std::collections::BTreeSet::new();
+    for file in files {
+        let mut start = file.min_time.div_euclid(nanos).saturating_mul(nanos);
+        while start <= file.max_time {
+            starts.insert(start);
+            match start.checked_add(nanos) {
+                Some(next) => start = next,
+                None => break,
+            }
+        }
+    }
+    starts
+        .into_iter()
+        .map(|start| (start, start.saturating_add(nanos)))
         .collect()
+}
+
+/// Group files, sorted by `min_time`, so that two files whose time ranges
+/// overlap or touch are in one group, also through a chain of overlaps.
+fn overlap_groups(files: Vec<ParquetFile>) -> Vec<Vec<ParquetFile>> {
+    let mut groups: Vec<Vec<ParquetFile>> = Vec::new();
+    let mut group_max_time = i64::MIN;
+    for file in files {
+        match groups.last_mut() {
+            Some(group) if file.min_time <= group_max_time => {
+                group_max_time = group_max_time.max(file.max_time);
+                group.push(file);
+            }
+            _ => {
+                group_max_time = file.max_time;
+                groups.push(vec![file]);
+            }
+        }
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -1619,6 +2100,190 @@ mod tests {
         let one = chunk_files_for_jobs(vec![file(1, 0)], 0);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].len(), 1);
+    }
+
+    fn file_with_range(id: u64, chunk_time: i64, min_time: i64, max_time: i64) -> ParquetFile {
+        ParquetFile {
+            id: crate::ParquetFileId::from(id),
+            path: format!("gen1/{id}.parquet").into(),
+            size_bytes: 1,
+            row_count: 1,
+            chunk_time,
+            min_time,
+            max_time,
+        }
+    }
+
+    #[test]
+    fn chunk_files_for_jobs_keeps_overlapping_files_in_one_job() {
+        let ids = |jobs: &[Vec<ParquetFile>]| -> Vec<Vec<u64>> {
+            jobs.iter()
+                .map(|job| job.iter().map(|f| f.id.as_u64()).collect())
+                .collect()
+        };
+        // 1, 2 and 3 are a chain: 1 overlaps 2, 2 touches 3. 4 and 5 overlap.
+        // 6 stands alone.
+        let files = vec![
+            file_with_range(6, 0, 400, 500),
+            file_with_range(1, 0, 0, 100),
+            file_with_range(2, 0, 94, 200),
+            file_with_range(3, 0, 200, 250),
+            file_with_range(4, 0, 251, 300),
+            file_with_range(5, 0, 294, 399),
+        ];
+
+        // A cut by count after three files is also a cut between two groups.
+        assert_eq!(
+            ids(&chunk_files_for_jobs(files.clone(), 3)),
+            vec![vec![1, 2, 3], vec![4, 5, 6]]
+        );
+        // A cut by count after four files would part 4 and 5. The job ends
+        // before the group.
+        assert_eq!(
+            ids(&chunk_files_for_jobs(files.clone(), 4)),
+            vec![vec![1, 2, 3], vec![4, 5, 6]]
+        );
+        // A group above the limit is cut by count, and the files around it
+        // are not pulled in.
+        assert_eq!(
+            ids(&chunk_files_for_jobs(files.clone(), 2)),
+            vec![vec![1, 2], vec![3], vec![4, 5], vec![6]]
+        );
+        assert_eq!(
+            ids(&chunk_files_for_jobs(files, 100)),
+            vec![vec![1, 2, 3, 4, 5, 6]]
+        );
+    }
+
+    #[test]
+    fn compacted_at_reads_the_time_from_the_file_name() {
+        let id = Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            1_797_000_000,
+            0,
+        ));
+        assert_eq!(
+            compacted_at_millis(&format!("n/dbs/d-1/t-2/gen3/2026-12-01/00-00/{id}.parquet")),
+            Some(1_797_000_000_000)
+        );
+        // A file of the writer, and names that are no compaction id.
+        assert_eq!(
+            compacted_at_millis("n/dbs/1/2/2026-12-01/00-00/0000000165.parquet"),
+            None
+        );
+        assert_eq!(
+            compacted_at_millis("n/dbs/d-1/t-2/gen3/x/165.parquet"),
+            None
+        );
+        let v4 = Uuid::new_v4();
+        assert_eq!(
+            compacted_at_millis(&format!("n/dbs/d-1/t-2/gen3/x/{v4}.parquet")),
+            None
+        );
+    }
+
+    #[test]
+    fn target_windows_cover_the_files_and_nothing_else() {
+        // One file from 5 to 25 and one from 61 to 62, windows of 10.
+        let files = vec![file_with_range(1, 0, 5, 25), file_with_range(2, 0, 61, 62)];
+        assert_eq!(
+            target_windows(&files, Duration::from_nanos(10)),
+            vec![(0, 10), (10, 20), (20, 30), (60, 70)]
+        );
+        // A file that ends on the first instant of a window reaches into it.
+        assert_eq!(
+            target_windows(&[file_with_range(1, 0, 5, 10)], Duration::from_nanos(10)),
+            vec![(0, 10), (10, 20)]
+        );
+        // Times before the epoch round down.
+        assert_eq!(
+            target_windows(&[file_with_range(1, 0, -5, -1)], Duration::from_nanos(10)),
+            vec![(-10, 0)]
+        );
+        assert!(target_windows(&[], Duration::from_nanos(10)).is_empty());
+    }
+
+    #[test]
+    fn gen1_files_of_the_open_chunk_wait() {
+        let h = Duration::from_secs(3600).as_nanos() as i64;
+        let ids =
+            |files: Vec<ParquetFile>| -> Vec<u64> { files.iter().map(|f| f.id.as_u64()).collect() };
+        let at = |secs: i64| iox_time::Time::from_timestamp_nanos(secs * 1_000_000_000);
+        let grace = Duration::from_secs(600);
+        // Two files of hour 0 and one of hour 1, which came from a snapshot in
+        // the middle of the hour.
+        let mut files = vec![
+            file_with_range(1, 0, 0, h / 2),
+            file_with_range(2, 0, h / 2 - 6, h - 1),
+            file_with_range(3, h, h, h + h / 3),
+        ];
+        let mut seen = None;
+
+        // Hour 1 is the newest chunk: its file waits. The chunk times are far
+        // in the past, as in a backfill; that does not close the chunk.
+        let now = 1_000_000;
+        assert_eq!(
+            ids(without_open_gen1_chunk(&files, grace, at(now), &mut seen)),
+            vec![1, 2]
+        );
+        assert_eq!(
+            ids(without_open_gen1_chunk(
+                &files,
+                grace,
+                at(now + 599),
+                &mut seen
+            )),
+            vec![1, 2]
+        );
+
+        // A second file of hour 1 arrives: the wait starts again.
+        files.push(file_with_range(4, h, h + h / 3 - 6, h + h / 2));
+        assert_eq!(
+            ids(without_open_gen1_chunk(
+                &files,
+                grace,
+                at(now + 600),
+                &mut seen
+            )),
+            vec![1, 2]
+        );
+        assert_eq!(
+            ids(without_open_gen1_chunk(
+                &files,
+                grace,
+                at(now + 1199),
+                &mut seen
+            )),
+            vec![1, 2]
+        );
+
+        // A file of hour 2 arrives: hour 1 is closed at once, hour 2 waits.
+        let mut with_hour_2 = files.clone();
+        with_hour_2.push(file_with_range(5, 2 * h, 2 * h, 2 * h + 10));
+        let mut seen_with_hour_2 = seen.clone();
+        assert_eq!(
+            ids(without_open_gen1_chunk(
+                &with_hour_2,
+                grace,
+                at(now + 601),
+                &mut seen_with_hour_2
+            )),
+            vec![1, 2, 3, 4]
+        );
+
+        // No further file for hour 1 and the grace is over: all files go.
+        assert_eq!(
+            ids(without_open_gen1_chunk(
+                &files,
+                grace,
+                at(now + 1200),
+                &mut seen
+            )),
+            vec![1, 2, 3, 4]
+        );
+
+        assert!(without_open_gen1_chunk(&[], grace, at(now), &mut seen).is_empty());
+        assert_eq!(seen, None);
     }
 
     #[test]
@@ -1757,6 +2422,9 @@ mod tests {
         CompactionService::new(
             CompactionConfig {
                 claim_ttl: Duration::from_secs(60),
+                gen1_open_chunk_grace: None,
+                merge_overlaps_after: None,
+                rewrite_compacted_before: None,
                 ..Default::default()
             },
             catalog,

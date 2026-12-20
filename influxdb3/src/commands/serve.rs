@@ -638,6 +638,49 @@ pub struct Config {
     )]
     pub compaction_delete_grace: humantime::Duration,
 
+    /// Leave the gen1 files of a table's newest gen1 chunk to a later compaction
+    /// until a later chunk has files, or until the chunk's files did not change
+    /// for this long. While a chunk still receives rows, a snapshot can cut
+    /// between two writes for one row, and a compaction that takes the files up
+    /// to the cut writes a file that overlaps later files in time. Queries then
+    /// have to deduplicate these files together. Set this above the longest
+    /// time between two snapshots. Defaults to the gen1 duration; `0s` takes
+    /// every gen1 file at once.
+    #[clap(
+        long = "compaction-open-chunk-grace",
+        env = "INFLUXDB3_COMPACTION_OPEN_CHUNK_GRACE",
+        action
+    )]
+    pub compaction_open_chunk_grace: Option<humantime::Duration>,
+
+    /// Merge the files of a table that overlap in time into files that do not,
+    /// once the set of overlapping files did not change for this long. Queries
+    /// have to deduplicate overlapping files together, on one thread, so a
+    /// table without them is faster to query. The first run rewrites every
+    /// file that overlaps another one. Unset: such files are left alone.
+    #[clap(
+        long = "compaction-merge-overlaps-after",
+        env = "INFLUXDB3_COMPACTION_MERGE_OVERLAPS_AFTER",
+        action
+    )]
+    pub compaction_merge_overlaps_after: Option<humantime::Duration>,
+
+    /// Write every compacted file again that a compaction wrote before this
+    /// time (RFC 3339, for example `2026-12-21T09:00:00Z`), once. Versions
+    /// before extended-3.12.3-3 could put two rows for one key into a
+    /// compacted file; a query that reads only that file returns both. The
+    /// rewrite deduplicates each such file and writes one file for each window
+    /// of its generation. Set this to the time at which the first version with
+    /// this option started, and keep it: a file is written again only once.
+    /// The compactor takes a few files in each cycle, so new files are still
+    /// compacted in between. Unset: no file is written again.
+    #[clap(
+        long = "compaction-rewrite-files-before",
+        env = "INFLUXDB3_COMPACTION_REWRITE_FILES_BEFORE",
+        action
+    )]
+    pub compaction_rewrite_files_before: Option<humantime::Timestamp>,
+
     /// Keep superseded gen{N-1} parquet objects on disk for at least this long
     /// *after the compaction that replaced them published*, before physically
     /// deleting them. Unlike `--compaction-delete-grace` (a short in-flight
@@ -2204,6 +2247,19 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
             }),
             checkpoint_every_n_cycles: 10,
             claim_ttl: Duration::from_secs(30 * 60),
+            gen1_open_chunk_grace: Some(
+                config
+                    .compaction_open_chunk_grace
+                    .map(Into::into)
+                    .unwrap_or_else(|| config.gen1_duration.as_duration()),
+            )
+            .filter(|grace: &Duration| !grace.is_zero()),
+            merge_overlaps_after: config.compaction_merge_overlaps_after.map(Into::into),
+            rewrite_compacted_before: config.compaction_rewrite_files_before.map(|before| {
+                iox_time::Time::from_datetime(chrono::DateTime::<chrono::Utc>::from(
+                    std::time::SystemTime::from(before),
+                ))
+            }),
         };
 
         let mut compaction_service = influxdb3_write::compaction::CompactionService::new(

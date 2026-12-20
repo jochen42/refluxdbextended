@@ -1084,3 +1084,26 @@ fn test_removed_files_for_unmerged_ids_change_nothing() {
     );
     assert_eq!(3, files[&DbId::from(0)][&TableId::from(0)].len());
 }
+
+#[test]
+fn persist_order_puts_compacted_files_before_gen1_files() {
+    let file = |id: u64, path: &str| ParquetFile {
+        id: ParquetFileId::from(id),
+        path: path.into(),
+        size_bytes: 1,
+        row_count: 1,
+        chunk_time: 0,
+        min_time: 0,
+        max_time: 1,
+    };
+    // The compaction that wrote file 9 ran while the writer persisted file 6.
+    let mut files = vec![
+        file(7, "w/dbs/1/2/2026-12-20/07-00/0000000007.parquet"),
+        file(9, "c/dbs/db-1/t-2/gen3/2026-12-19/00-00/b.parquet"),
+        file(6, "w/dbs/1/2/2026-12-20/07-00/0000000006.parquet"),
+        file(4, "c/dbs/db-1/t-2/gen2/2026-12-20/06-00/a.parquet"),
+    ];
+    sort_by_persist_order(&mut files);
+    let ids: Vec<u64> = files.iter().map(|f| f.id.as_u64()).collect();
+    assert_eq!(ids, vec![4, 9, 6, 7]);
+}

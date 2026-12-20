@@ -838,6 +838,7 @@ pub fn parquet_chunk_from_file(
         id: ChunkId::new(),
         chunk_order: ChunkOrder::new(chunk_order),
         parquet_exec,
+        may_contain_pk_duplicates: false,
     }
 }
 

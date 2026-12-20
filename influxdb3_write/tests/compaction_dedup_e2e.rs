@@ -210,6 +210,9 @@ async fn writes_for_one_key_are_one_row() {
     a_buffered_write_and_a_persisted_write_for_one_key_are_one_row().await;
     two_writes_for_one_key_are_one_row_before_and_after_compaction().await;
     the_later_write_of_a_field_wins_before_and_after_compaction().await;
+    overlapping_files_are_merged_into_files_that_do_not_overlap().await;
+    a_merge_waits_and_a_late_file_does_not_start_the_wait_again().await;
+    a_compacted_file_of_an_old_version_is_written_again().await;
 }
 
 /// A row in the buffer and a row in a parquet file for one primary key are one
@@ -272,6 +275,9 @@ async fn two_writes_for_one_key_are_one_row_before_and_after_compaction() {
             consumer_convergence: None,
             checkpoint_every_n_cycles: 0,
             claim_ttl: Duration::from_secs(60),
+            gen1_open_chunk_grace: None,
+            merge_overlaps_after: None,
+            rewrite_compacted_before: None,
         },
         Arc::clone(&catalog),
         Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
@@ -406,6 +412,9 @@ async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
             consumer_convergence: None,
             checkpoint_every_n_cycles: 0,
             claim_ttl: Duration::from_secs(60),
+            gen1_open_chunk_grace: None,
+            merge_overlaps_after: None,
+            rewrite_compacted_before: None,
         },
         Arc::clone(&catalog),
         Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
@@ -459,4 +468,308 @@ async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
         Some(2),
         "after compaction: the later write wins"
     );
+}
+
+/// A row arrives after the rows around it were compacted, so its gen1 file
+/// overlaps the compacted file in time. The merge writes files that do not
+/// overlap, one for each window of the compacted file's generation, and the
+/// late row replaces the row it was written over.
+async fn overlapping_files_are_merged_into_files_that_do_not_overlap() {
+    let TestEnv {
+        object_store,
+        time_provider,
+        catalog,
+        persister,
+        metric_registry,
+        executor,
+        write_buffer,
+    } = setup().await;
+    let db_id = catalog.db_name_to_id(DB).unwrap();
+
+    let compaction_service = CompactionService::new(
+        merge_config(Duration::ZERO),
+        Arc::clone(&catalog),
+        Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+        Arc::clone(&persister),
+        Arc::clone(&executor),
+        Arc::clone(&object_store),
+        Arc::clone(&time_provider),
+        ShutdownManager::new_testing().register("test"),
+        Arc::clone(&metric_registry),
+    );
+    let files = || {
+        let table_id = catalog
+            .db_schema(DB)
+            .unwrap()
+            .table_definition(TABLE)
+            .unwrap()
+            .table_id;
+        let mut files = write_buffer.persisted_files().get_files(db_id, table_id);
+        files.sort_by_key(|f| f.min_time);
+        files
+    };
+
+    // Four rows in four windows of gen2, compacted to one gen2 file.
+    for ts in [20, 130, 240, 350] {
+        write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
+    }
+    assert_eq!(compact(&compaction_service).await, 1);
+    assert_eq!(files().len(), 1);
+    assert_eq!((files()[0].min_time, files()[0].max_time), (20, 350));
+
+    // A late row inside the range of the gen2 file, with a new value, and a
+    // late row before it.
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 240")).await;
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=9i 10")).await;
+    assert_eq!(files().len(), 3);
+
+    // One job: the gen2 file and the gen1 file that overlaps it.
+    assert_eq!(compact(&compaction_service).await, 1);
+    let after = files();
+    let ranges: Vec<(i64, i64, u64)> = after
+        .iter()
+        .map(|f| (f.min_time, f.max_time, f.row_count))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            (10, 10, 1),
+            (20, 20, 1),
+            (130, 130, 1),
+            (240, 240, 1),
+            (350, 350, 1)
+        ],
+        "one file for each window with rows, and the gen1 file that overlapped nothing"
+    );
+    for pair in after.windows(2) {
+        assert!(
+            pair[0].max_time < pair[1].min_time,
+            "files overlap: {pair:?}"
+        );
+    }
+    assert_eq!(
+        after.iter().filter(|f| f.path.contains("/gen2/")).count(),
+        4
+    );
+
+    let batch = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(batch.num_rows(), 5);
+    assert_eq!(a_at(&batch, 240), Some(2), "the late write wins");
+    assert_eq!(a_at(&batch, 130), Some(1));
+
+    // Nothing overlaps any more: no further merge.
+    assert_eq!(compact(&compaction_service).await, 0);
+}
+
+/// A compactor that merges overlapping files after `quiet`. Windows: gen2 100
+/// ns, gen3 100,000 ns.
+fn merge_config(quiet: Duration) -> CompactionConfig {
+    let mut gen_durations = HashMap::new();
+    gen_durations.insert(1, Duration::from_nanos(1));
+    gen_durations.insert(2, Duration::from_nanos(100));
+    gen_durations.insert(3, Duration::from_nanos(100_000));
+    CompactionConfig {
+        enabled: true,
+        interval: Duration::from_secs(1),
+        max_files_per_run: 10,
+        min_files_for_compaction: 2,
+        max_concurrent_compactions: 4,
+        generation_durations: gen_durations,
+        delete_grace: Duration::ZERO,
+        keep_generations_trailing_window: Duration::ZERO,
+        cold_gc_enabled: false,
+        cold_gc_max_deletes_per_run: 5000,
+        consumer_convergence: None,
+        checkpoint_every_n_cycles: 0,
+        claim_ttl: Duration::from_secs(60),
+        gen1_open_chunk_grace: None,
+        merge_overlaps_after: Some(quiet),
+        rewrite_compacted_before: None,
+    }
+}
+
+/// The merge of a compacted file with late files waits for the quiet time.
+/// The wait counts from the first late file: a table that gets a late row
+/// every few minutes is still merged. While the files wait, no other
+/// compaction takes them.
+async fn a_merge_waits_and_a_late_file_does_not_start_the_wait_again() {
+    let TestEnv {
+        object_store,
+        time_provider: _,
+        catalog,
+        persister,
+        metric_registry,
+        executor,
+        write_buffer,
+    } = setup().await;
+    let db_id = catalog.db_name_to_id(DB).unwrap();
+    let clock = Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(0)));
+    let compaction_service = CompactionService::new(
+        merge_config(Duration::from_secs(600)),
+        Arc::clone(&catalog),
+        Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+        Arc::clone(&persister),
+        Arc::clone(&executor),
+        Arc::clone(&object_store),
+        Arc::clone(&clock) as Arc<dyn iox_time::TimeProvider>,
+        ShutdownManager::new_testing().register("test"),
+        Arc::clone(&metric_registry),
+    );
+    let file_count = || {
+        let table_id = catalog
+            .db_schema(DB)
+            .unwrap()
+            .table_definition(TABLE)
+            .unwrap()
+            .table_id;
+        write_buffer
+            .persisted_files()
+            .get_files(db_id, table_id)
+            .len()
+    };
+
+    for ts in [20, 130, 240, 350] {
+        write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
+    }
+    assert_eq!(compact(&compaction_service).await, 1);
+    assert_eq!(file_count(), 1);
+
+    // Two late rows inside the gen2 file. They are two gen1 files that span a
+    // gen2 window, but they wait for the merge.
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 130")).await;
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 240")).await;
+    assert_eq!(compact(&compaction_service).await, 0);
+    assert_eq!(file_count(), 3);
+
+    // Five minutes later a third late row comes.
+    clock.inc(Duration::from_secs(300));
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=3i 350")).await;
+    assert_eq!(compact(&compaction_service).await, 0);
+    assert_eq!(file_count(), 4);
+
+    // Ten minutes after the first late row: one merge with all of them.
+    clock.inc(Duration::from_secs(300));
+    assert_eq!(compact(&compaction_service).await, 1);
+    assert_eq!(file_count(), 4, "one gen2 file for each window");
+
+    let batch = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(batch.num_rows(), 4);
+    assert_eq!(a_at(&batch, 20), Some(1));
+    assert_eq!(a_at(&batch, 130), Some(2));
+    assert_eq!(a_at(&batch, 240), Some(2));
+    assert_eq!(a_at(&batch, 350), Some(3));
+    assert_eq!(compact(&compaction_service).await, 0);
+}
+
+/// A compacted file from a version with the partition id defect holds two rows
+/// for each key. No other file overlaps it, so neither a query nor a
+/// compaction deduplicates it. With `rewrite_compacted_before` the compactor
+/// writes it again, once, as files with one row for each key.
+async fn a_compacted_file_of_an_old_version_is_written_again() {
+    let TestEnv {
+        object_store,
+        time_provider: _,
+        catalog,
+        persister,
+        metric_registry,
+        executor,
+        write_buffer,
+    } = setup().await;
+    let db_id = catalog.db_name_to_id(DB).unwrap();
+
+    // Three rows, to have the table and its schema.
+    for ts in [20, 130, 240] {
+        write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
+    }
+    let table_id = catalog
+        .db_schema(DB)
+        .unwrap()
+        .table_definition(TABLE)
+        .unwrap()
+        .table_id;
+    let rows = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(rows.num_rows(), 3);
+
+    // The file of the old version: each of the three rows twice, written by a
+    // compaction at 1000 s. It takes the place of the gen1 files.
+    let twice = arrow::array::UInt32Array::from(vec![0, 0, 1, 1, 2, 2]);
+    let doubled = arrow::compute::take_record_batch(&rows, &twice).unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut bytes, doubled.schema(), None).unwrap();
+    writer.write(&doubled).unwrap();
+    writer.close().unwrap();
+    let compaction_id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1_000, 0));
+    let path = format!(
+        "{}/dbs/{DB}-{}/{TABLE}-{}/gen2/1970-01-01/00-00/{compaction_id}.parquet",
+        persister.node_identifier_prefix(),
+        db_id.get(),
+        table_id.get(),
+    );
+    let old_file = influxdb3_write::ParquetFile {
+        id: influxdb3_id::ParquetFileId::new(),
+        path: path.as_str().into(),
+        size_bytes: bytes.len() as u64,
+        row_count: 6,
+        chunk_time: 0,
+        min_time: 20,
+        max_time: 240,
+    };
+    object_store
+        .put(&object_store::path::Path::from(path), bytes.into())
+        .await
+        .unwrap();
+    let persisted = write_buffer.persisted_files();
+    let gen1_files = persisted.get_files(db_id, table_id);
+    assert_eq!(gen1_files.len(), 3);
+    persisted.remove_persisted_files(&db_id, &table_id, &gen1_files);
+    persisted.add_persisted_file(&db_id, &table_id, &old_file);
+
+    // A query reads both rows of each key.
+    let before = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(before.num_rows(), 6);
+
+    let service = |rewrite_compacted_before: Option<iox_time::Time>| {
+        let mut config = merge_config(Duration::ZERO);
+        config.merge_overlaps_after = None;
+        config.rewrite_compacted_before = rewrite_compacted_before;
+        CompactionService::new(
+            config,
+            Arc::clone(&catalog),
+            Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+            Arc::clone(&persister),
+            Arc::clone(&executor),
+            Arc::clone(&object_store),
+            Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(
+                1_000_000_000_000_000,
+            ))) as Arc<dyn iox_time::TimeProvider>,
+            ShutdownManager::new_testing().register("test"),
+            Arc::clone(&metric_registry),
+        )
+    };
+    let seconds = |s: i64| iox_time::Time::from_timestamp_nanos(s * 1_000_000_000);
+
+    // Without the option, and with a time before the file was written, the
+    // file stays.
+    assert_eq!(compact(&service(None)).await, 0);
+    assert_eq!(compact(&service(Some(seconds(500)))).await, 0);
+    assert_eq!(persisted.get_files(db_id, table_id).len(), 1);
+
+    // With a time after it: one job, one file for each gen2 window.
+    let rewriting = service(Some(seconds(2_000)));
+    assert_eq!(compact(&rewriting).await, 1);
+    let mut after = persisted.get_files(db_id, table_id);
+    after.sort_by_key(|f| f.min_time);
+    let ranges: Vec<(i64, i64, u64)> = after
+        .iter()
+        .map(|f| (f.min_time, f.max_time, f.row_count))
+        .collect();
+    assert_eq!(ranges, vec![(20, 20, 1), (130, 130, 1), (240, 240, 1)]);
+    let rows = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(rows.num_rows(), 3);
+
+    // The new files are not written again, also not by a compactor that
+    // starts later with the same time.
+    assert_eq!(compact(&rewriting).await, 0);
+    assert_eq!(compact(&service(Some(seconds(2_000)))).await, 0);
 }
