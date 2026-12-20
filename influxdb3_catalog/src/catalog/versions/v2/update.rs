@@ -106,7 +106,11 @@ impl Catalog {
     pub fn begin(&self, db_name: &str) -> Result<DatabaseCatalogTransaction> {
         debug!(db_name, "starting catalog transaction");
         let inner = self.inner.read();
-        match self.db_schema(db_name) {
+        // Read the database from the guard that is held. `self.db_schema()`
+        // takes the read lock again: when a writer waits for the lock between
+        // the two, the second read waits for the writer and the writer waits
+        // for the first read. No request gets the catalog after that.
+        match inner.databases.get_by_name(db_name) {
             Some(database_schema) => Ok(DatabaseCatalogTransaction {
                 catalog_sequence: inner.sequence_number(),
                 current_table_count: inner.table_count(),

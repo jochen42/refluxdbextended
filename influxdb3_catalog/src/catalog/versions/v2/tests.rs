@@ -3473,3 +3473,53 @@ async fn test_create_table_with_valid_names(
         );
     }
 }
+
+/// `begin` took the read lock of the catalog two times. When a commit waited
+/// for the write lock between the two, `begin` waited for the commit and the
+/// commit waited for `begin`, and no request got the catalog after that.
+/// Here some threads call `begin` all the time while one task commits new
+/// tables; with the two locks this stops after a few commits.
+#[test]
+fn begin_and_a_commit_that_waits_do_not_lock_the_catalog() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (done, finished) = std::sync::mpsc::channel();
+    // The work runs on threads of its own: if they lock, they stay locked and
+    // this test fails after the wait.
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let catalog = Arc::new(runtime.block_on(Catalog::new_in_memory("host")).unwrap());
+        runtime.block_on(catalog.create_database("db")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        for _ in 0..6 {
+            let catalog = Arc::clone(&catalog);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    catalog.begin("db").unwrap();
+                }
+            });
+        }
+        runtime.block_on(async {
+            for i in 0..300 {
+                loop {
+                    let mut txn = catalog.begin("db").unwrap();
+                    txn.table_or_create(&format!("t{i}")).unwrap();
+                    if let Prompt::Success(_) = catalog.commit(txn).await.unwrap() {
+                        break;
+                    }
+                }
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(catalog.db_schema("db").unwrap().tables().count(), 300);
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the commits did not finish: the catalog is locked");
+}
