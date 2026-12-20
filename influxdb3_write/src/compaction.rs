@@ -973,25 +973,63 @@ impl CompactionService {
             .collect();
 
         let mut out = MergeGroups::default();
+        // Old files that are written again and that follow one another. They
+        // become one job when they reach into the same window: an old file
+        // does not start and end at a window, so each window has the end of
+        // one old file and the start of the next, and one job for each old
+        // file would leave two files in each window.
+        let mut old: Option<MergeGroup> = None;
         for group in overlap_groups(candidates.into_iter().map(|(_, f)| f).collect()) {
             let lowest = group.iter().map(|f| generations[&f.id]).min().unwrap_or(1);
             let highest = group.iter().map(|f| generations[&f.id]).max().unwrap_or(1);
-            let rewrite = group
-                .iter()
-                .any(|f| self.is_from_before_the_rewrite_time(f));
-            let quiet = self
-                .config
-                .merge_overlaps_after
-                .filter(|_| group.len() >= 2 && highest > 1);
-            if !rewrite && quiet.is_none() {
+            let target_duration = self.config.generation_durations.get(&highest).copied();
+            let rewrite = target_duration.is_some()
+                && group.len() <= self.config.max_files_per_run.max(1)
+                && group
+                    .iter()
+                    .any(|f| self.is_from_before_the_rewrite_time(f));
+            if rewrite {
+                let joined = match old.as_mut() {
+                    Some(old)
+                        if old.highest_generation == highest
+                            && old.files.len() + group.len()
+                                <= self.config.max_files_per_run.max(1)
+                            && target_duration
+                                .is_some_and(|d| share_a_window(&old.files, &group, d)) =>
+                    {
+                        old.lowest_generation = old.lowest_generation.min(lowest);
+                        old.files.extend(group.iter().cloned());
+                        true
+                    }
+                    _ => false,
+                };
+                if !joined {
+                    self.push_rewrite(old.take(), &mut out, rewrites_left);
+                    old = Some(MergeGroup {
+                        lowest_generation: lowest,
+                        highest_generation: highest,
+                        files: group,
+                        split_by_target_window: true,
+                    });
+                }
                 continue;
             }
-            let Some(target_duration) = self.config.generation_durations.get(&highest) else {
+            // A file between two old files that is not written again: the old
+            // files stay two jobs, or the new file would reach over this one.
+            self.push_rewrite(old.take(), &mut out, rewrites_left);
+
+            let Some(quiet) = self
+                .config
+                .merge_overlaps_after
+                .filter(|_| group.len() >= 2 && highest > 1)
+            else {
                 continue;
             };
-            let windows = merge_window_count(&group, *target_duration);
-            let too_many_files = group.len() > self.config.max_files_per_run.max(1);
-            if too_many_files || (!rewrite && windows > MAX_MERGE_WINDOWS) {
+            let Some(target_duration) = target_duration else {
+                continue;
+            };
+            let windows = merge_window_count(&group, target_duration);
+            if group.len() > self.config.max_files_per_run.max(1) || windows > MAX_MERGE_WINDOWS {
                 // Too much for one job. The compaction to the next generation
                 // takes the files in parts.
                 debug!(
@@ -1003,43 +1041,60 @@ impl CompactionService {
                 continue;
             }
             out.waiting.extend(group.iter().map(|f| f.id));
-
-            let ready = if rewrite {
-                let ready = *rewrites_left > 0;
-                *rewrites_left = rewrites_left.saturating_sub(1);
-                ready
-            } else {
-                let mut compacted: Vec<ParquetFileId> = group
-                    .iter()
-                    .filter(|f| generations[&f.id] > 1)
-                    .map(|f| f.id)
-                    .collect();
-                compacted.sort();
-                let key = (db_id, table_id, compacted);
-                let first_seen = *self
-                    .merge_candidates
-                    .lock()
-                    .entry(key.clone())
-                    .or_insert(now);
-                out.seen.push(key);
-                let waited = now
-                    .checked_duration_since(first_seen)
-                    .unwrap_or(Duration::ZERO);
-                quiet.is_some_and(|quiet| waited >= quiet)
-            };
-            if ready {
+            let mut compacted: Vec<ParquetFileId> = group
+                .iter()
+                .filter(|f| generations[&f.id] > 1)
+                .map(|f| f.id)
+                .collect();
+            compacted.sort();
+            let key = (db_id, table_id, compacted);
+            let first_seen = *self
+                .merge_candidates
+                .lock()
+                .entry(key.clone())
+                .or_insert(now);
+            out.seen.push(key);
+            let waited = now
+                .checked_duration_since(first_seen)
+                .unwrap_or(Duration::ZERO);
+            if waited >= quiet {
                 out.ready.push(MergeGroup {
                     lowest_generation: lowest,
                     highest_generation: highest,
                     files: group,
-                    // A file of an old version can reach over more windows
-                    // than one job should write. It is then written as one
-                    // file again, as the old version wrote it.
-                    split_by_target_window: windows <= MAX_MERGE_WINDOWS,
+                    split_by_target_window: true,
                 });
             }
         }
+        self.push_rewrite(old.take(), &mut out, rewrites_left);
         out
+    }
+
+    /// Add a job that writes old files again, if the cycle has one left. The
+    /// files wait in any case: no other job takes them.
+    fn push_rewrite(
+        &self,
+        group: Option<MergeGroup>,
+        out: &mut MergeGroups,
+        rewrites_left: &mut usize,
+    ) {
+        let Some(mut group) = group else {
+            return;
+        };
+        out.waiting.extend(group.files.iter().map(|f| f.id));
+        if *rewrites_left == 0 {
+            return;
+        }
+        *rewrites_left -= 1;
+        // A file of an old version can reach over more windows than one job
+        // should write. It is then written as one file again, as the old
+        // version wrote it.
+        group.split_by_target_window = self
+            .config
+            .generation_durations
+            .get(&group.highest_generation)
+            .is_some_and(|d| merge_window_count(&group.files, *d) <= MAX_MERGE_WINDOWS);
+        out.ready.push(group);
     }
 
     /// Run a set of jobs that share one claim path sequentially under a
@@ -1931,6 +1986,18 @@ fn merge_window_count(files: &[ParquetFile], duration: Duration) -> u64 {
     let first = files.iter().map(|f| f.min_time).min().unwrap_or(0);
     let last = files.iter().map(|f| f.max_time).max().unwrap_or(0);
     (last.div_euclid(nanos) as i128 - first.div_euclid(nanos) as i128 + 1).max(0) as u64
+}
+
+/// Whether the last row of `earlier` and the first row of `later` are in one
+/// window of `duration`. `later` starts after `earlier` ends.
+fn share_a_window(earlier: &[ParquetFile], later: &[ParquetFile], duration: Duration) -> bool {
+    let nanos = (duration.as_nanos().min(i64::MAX as u128) as i64).max(1);
+    let end = earlier.iter().map(|f| f.max_time).max();
+    let start = later.iter().map(|f| f.min_time).min();
+    match (end, start) {
+        (Some(end), Some(start)) => end.div_euclid(nanos) == start.div_euclid(nanos),
+        _ => false,
+    }
 }
 
 /// What [`CompactionService::merge_groups`] found for one table.

@@ -661,10 +661,11 @@ async fn a_merge_waits_and_a_late_file_does_not_start_the_wait_again() {
     assert_eq!(compact(&compaction_service).await, 0);
 }
 
-/// A compacted file from a version with the partition id defect holds two rows
-/// for each key. No other file overlaps it, so neither a query nor a
-/// compaction deduplicates it. With `rewrite_compacted_before` the compactor
-/// writes it again, once, as files with one row for each key.
+/// Compacted files from a version with the partition id defect hold two rows
+/// for a key. No other file overlaps them, so neither a query nor a compaction
+/// deduplicates them. With `rewrite_compacted_before` the compactor writes
+/// them again, once, as files with one row for each key: one file for each
+/// window, also where one old file ends and the next starts in a window.
 async fn a_compacted_file_of_an_old_version_is_written_again() {
     let TestEnv {
         object_store,
@@ -677,8 +678,8 @@ async fn a_compacted_file_of_an_old_version_is_written_again() {
     } = setup().await;
     let db_id = catalog.db_name_to_id(DB).unwrap();
 
-    // Three rows, to have the table and its schema.
-    for ts in [20, 130, 240] {
+    // Four rows, to have the table and its schema.
+    for ts in [20, 130, 170, 240] {
         write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
     }
     let table_id = catalog
@@ -688,46 +689,54 @@ async fn a_compacted_file_of_an_old_version_is_written_again() {
         .unwrap()
         .table_id;
     let rows = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(rows.num_rows(), 3);
+    assert_eq!(rows.num_rows(), 4);
 
-    // The file of the old version: each of the three rows twice, written by a
-    // compaction at 1000 s. It takes the place of the gen1 files.
-    let twice = arrow::array::UInt32Array::from(vec![0, 0, 1, 1, 2, 2]);
-    let doubled = arrow::compute::take_record_batch(&rows, &twice).unwrap();
-    let mut bytes = Vec::new();
-    let mut writer =
-        parquet::arrow::ArrowWriter::try_new(&mut bytes, doubled.schema(), None).unwrap();
-    writer.write(&doubled).unwrap();
-    writer.close().unwrap();
-    let compaction_id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1_000, 0));
-    let path = format!(
-        "{}/dbs/{DB}-{}/{TABLE}-{}/gen2/1970-01-01/00-00/{compaction_id}.parquet",
-        persister.node_identifier_prefix(),
-        db_id.get(),
-        table_id.get(),
-    );
-    let old_file = influxdb3_write::ParquetFile {
-        id: influxdb3_id::ParquetFileId::new(),
-        path: path.as_str().into(),
-        size_bytes: bytes.len() as u64,
-        row_count: 6,
-        chunk_time: 0,
-        min_time: 20,
-        max_time: 240,
-    };
-    object_store
-        .put(&object_store::path::Path::from(path), bytes.into())
-        .await
-        .unwrap();
+    // The files of the old version, written by compactions at 1000 s and
+    // 1001 s: one with the rows at 20 and 130 twice, one with the row at 170
+    // once and the row at 240 twice. Both reach into the gen2 window
+    // [100, 200). They take the place of the gen1 files.
     let persisted = write_buffer.persisted_files();
     let gen1_files = persisted.get_files(db_id, table_id);
-    assert_eq!(gen1_files.len(), 3);
+    assert_eq!(gen1_files.len(), 4);
     persisted.remove_persisted_files(&db_id, &table_id, &gen1_files);
-    persisted.add_persisted_file(&db_id, &table_id, &old_file);
+    for (written_at, picks, min_time, max_time) in [
+        (1_000, vec![0, 0, 1, 1], 20, 130),
+        (1_001, vec![2, 3, 3], 170, 240),
+    ] {
+        let picks = arrow::array::UInt32Array::from(picks);
+        let batch = arrow::compute::take_record_batch(&rows, &picks).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let compaction_id =
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, written_at, 0));
+        let path = format!(
+            "{}/dbs/{DB}-{}/{TABLE}-{}/gen2/1970-01-01/00-00/{compaction_id}.parquet",
+            persister.node_identifier_prefix(),
+            db_id.get(),
+            table_id.get(),
+        );
+        let old_file = influxdb3_write::ParquetFile {
+            id: influxdb3_id::ParquetFileId::new(),
+            path: path.as_str().into(),
+            size_bytes: bytes.len() as u64,
+            row_count: batch.num_rows() as u64,
+            chunk_time: 0,
+            min_time,
+            max_time,
+        };
+        object_store
+            .put(&object_store::path::Path::from(path), bytes.into())
+            .await
+            .unwrap();
+        persisted.add_persisted_file(&db_id, &table_id, &old_file);
+    }
 
-    // A query reads both rows of each key.
+    // A query reads both rows of a key.
     let before = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(before.num_rows(), 6);
+    assert_eq!(before.num_rows(), 7);
 
     let service = |rewrite_compacted_before: Option<iox_time::Time>| {
         let mut config = merge_config(Duration::ZERO);
@@ -749,13 +758,13 @@ async fn a_compacted_file_of_an_old_version_is_written_again() {
     };
     let seconds = |s: i64| iox_time::Time::from_timestamp_nanos(s * 1_000_000_000);
 
-    // Without the option, and with a time before the file was written, the
-    // file stays.
+    // Without the option, and with a time before the files were written, the
+    // files stay.
     assert_eq!(compact(&service(None)).await, 0);
     assert_eq!(compact(&service(Some(seconds(500)))).await, 0);
-    assert_eq!(persisted.get_files(db_id, table_id).len(), 1);
+    assert_eq!(persisted.get_files(db_id, table_id).len(), 2);
 
-    // With a time after it: one job, one file for each gen2 window.
+    // With a time after them: one job for both, one file for each gen2 window.
     let rewriting = service(Some(seconds(2_000)));
     assert_eq!(compact(&rewriting).await, 1);
     let mut after = persisted.get_files(db_id, table_id);
@@ -764,9 +773,9 @@ async fn a_compacted_file_of_an_old_version_is_written_again() {
         .iter()
         .map(|f| (f.min_time, f.max_time, f.row_count))
         .collect();
-    assert_eq!(ranges, vec![(20, 20, 1), (130, 130, 1), (240, 240, 1)]);
+    assert_eq!(ranges, vec![(20, 20, 1), (130, 170, 2), (240, 240, 1)]);
     let rows = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(rows.num_rows(), 3);
+    assert_eq!(rows.num_rows(), 4);
 
     // The new files are not written again, also not by a compactor that
     // starts later with the same time.

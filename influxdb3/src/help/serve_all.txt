@@ -198,6 +198,20 @@ Examples:
                                                  [env: INFLUXDB3_MAX_COMPACTION_FILES=]
   --min-files-for-compaction <N>               Minimum files required for compaction [default: 10]
                                                  [env: INFLUXDB3_MIN_FILES_FOR_COMPACTION=]
+  --compaction-open-chunk-grace <DURATION>     Leave the gen1 files of a table's newest gen1 chunk
+                                               alone until a later chunk has files or the chunk's
+                                               files did not change for this long. 0s = take every
+                                               gen1 file at once [default: the gen1 duration]
+                                                 [env: INFLUXDB3_COMPACTION_OPEN_CHUNK_GRACE=]
+  --compaction-merge-overlaps-after <DURATION> Merge files that overlap a compacted file in time
+                                               into files that do not, once they overlapped for
+                                               this long [default: off]
+                                                 [env: INFLUXDB3_COMPACTION_MERGE_OVERLAPS_AFTER=]
+  --compaction-rewrite-files-before <TIME>     Write every compacted file from before this time
+                                               (RFC 3339) again, once, and deduplicate it. Set it
+                                               to the first start of a version with this option
+                                               [default: off]
+                                                 [env: INFLUXDB3_COMPACTION_REWRITE_FILES_BEFORE=]
   --mode <MODE>                                Role this process plays: all, writer, compactor, querier
                                                [default: all]
                                                  [env: INFLUXDB3_MODE=]
