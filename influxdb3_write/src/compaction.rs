@@ -1018,7 +1018,14 @@ impl CompactionService {
     ) -> Result<Vec<Arc<dyn iox_query::QueryChunk>>> {
         let mut chunks = Vec::with_capacity(files.len());
 
-        for (i, file) in files.iter().enumerate() {
+        // For rows with one key, the chunk with the higher order wins. Give the
+        // order in persist order, as the query path does. The job's files are in
+        // time order, and with that order a compaction could bring back a value
+        // that a later write had replaced.
+        let mut files: Vec<&ParquetFile> = files.iter().collect();
+        files.sort_by_key(|f| f.id);
+
+        for (i, file) in files.into_iter().enumerate() {
             let chunk = crate::write_buffer::parquet_chunk_from_file(
                 file,
                 schema,

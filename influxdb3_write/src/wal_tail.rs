@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use data_types::{ChunkId, ChunkOrder, PartitionHashId, PartitionKey, TimestampMinMax};
+use data_types::{ChunkId, ChunkOrder, TimestampMinMax};
 use datafusion::common::DataFusionError;
 use influxdb3_catalog::catalog::{Catalog, DatabaseSchema, TableDefinition};
 use influxdb3_shutdown::ShutdownToken;
@@ -343,7 +343,7 @@ impl WalTailBuffer {
         }
 
         let mut out: Vec<Arc<dyn QueryChunk>> = Vec::with_capacity(by_partition.len());
-        for (chunk_time, (ts_min_max, batches)) in by_partition {
+        for (_chunk_time, (ts_min_max, batches)) in by_partition {
             // Concatenate the per-file batches into a single batch. The downstream
             // dedup/sort cost is dominated by the *number of batches*, not chunks
             // (sort-preserving-merge over many small streams), so merging them is
@@ -363,17 +363,14 @@ impl WalTailBuffer {
                 batches: vec![batch],
                 schema: influx_schema.clone(),
                 stats: Arc::new(stats),
-                // Same partition id as the parquet file for this gen1 chunk
+                // Same partition id as the parquet chunks
                 // (`parquet_chunk_from_file`). The planner only deduplicates
                 // chunks within one partition, and a snapshot persists every
                 // buffered row below its end-time marker, including rows from
                 // WAL files after its `wal_file_sequence_number` that stay in
                 // the tail. With a separate partition those rows were counted
                 // twice until a later snapshot evicted their file.
-                partition_id: PartitionHashId::new(
-                    data_types::TableId::new(0),
-                    &PartitionKey::from(chunk_time.to_string()),
-                ),
+                partition_id: crate::chunk::query_chunk_partition_id(),
                 sort_key: None,
                 id: ChunkId::new(),
                 chunk_order: ChunkOrder::new(chunk_order),
@@ -544,9 +541,11 @@ mod tests {
 
     /// A snapshot can persist rows whose WAL file stays in the tail. The planner
     /// only dedupes within a partition, so a tail chunk must share the partition
-    /// id of the parquet file for the same gen1 chunk, or those rows count twice.
+    /// id of the parquet file that holds those rows, or the rows count twice.
+    /// That file can be a gen1 file or a compaction output with a different
+    /// chunk time.
     #[tokio::test]
-    async fn tail_chunk_shares_partition_with_parquet_of_same_gen1_chunk() {
+    async fn tail_chunk_shares_partition_with_parquet_chunks() {
         let catalog = Catalog::new_in_memory("t").await.unwrap();
         let writer = TestWriter::new_with_catalog(Arc::clone(&catalog));
         let batch = writer
@@ -574,6 +573,22 @@ mod tests {
             None,
         );
         assert_eq!(tail[0].partition_id(), parquet.partition_id());
+
+        // A compaction output that holds the same row has the chunk time of
+        // its own generation.
+        let compacted_file = crate::ParquetFile {
+            chunk_time: 3_600_000_000_000,
+            ..crate::ParquetFile::create_for_test("dbs/1/0/gen2/y.parquet")
+        };
+        let compacted = crate::write_buffer::parquet_chunk_from_file(
+            &compacted_file,
+            &table_def.schema,
+            datafusion::execution::object_store::ObjectStoreUrl::parse("iox://influxdb3/").unwrap(),
+            Arc::new(object_store::memory::InMemory::new()),
+            1,
+            None,
+        );
+        assert_eq!(tail[0].partition_id(), compacted.partition_id());
     }
 
     #[tokio::test]
@@ -619,10 +634,7 @@ mod tests {
             batches,
             schema: influx_schema.clone(),
             stats: Arc::new(stats),
-            partition_id: PartitionHashId::new(
-                data_types::TableId::new(0),
-                &PartitionKey::from("wal-tail".to_string()),
-            ),
+            partition_id: crate::chunk::query_chunk_partition_id(),
             sort_key: None,
             id: ChunkId::new(),
             chunk_order: ChunkOrder::new(0),

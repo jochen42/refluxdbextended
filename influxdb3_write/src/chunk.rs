@@ -1,5 +1,5 @@
 use arrow::array::RecordBatch;
-use data_types::{ChunkId, ChunkOrder, PartitionHashId};
+use data_types::{ChunkId, ChunkOrder, PartitionHashId, PartitionKey, TableId};
 use datafusion::common::Statistics;
 use iox_query::chunk_statistics::ChunkStatistics;
 use iox_query::{QueryChunk, QueryChunkData};
@@ -7,7 +7,24 @@ use parquet_file::storage::DataSourceExecInput;
 use schema::Schema;
 use schema::sort::SortKey;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// The partition id of every chunk that a query or a compaction reads.
+///
+/// The planner deduplicates only chunks that share a partition id: it takes a
+/// partition as a set of rows whose primary keys are in no other partition
+/// (`iox_query::physical_optimizer::dedup::split::SplitDedup`). An id derived
+/// from the `chunk_time` of a file does not have this property here. A
+/// compaction output starts at the lowest time of its inputs and can cover
+/// more than one window of its generation, so two files that hold a row for
+/// the same primary key can have different chunk times. With one id for all
+/// chunks, the time ranges of the chunks alone decide which chunks the planner
+/// deduplicates together.
+pub fn query_chunk_partition_id() -> PartitionHashId {
+    static ID: LazyLock<PartitionHashId> =
+        LazyLock::new(|| PartitionHashId::new(TableId::new(0), &PartitionKey::from("all")));
+    ID.clone()
+}
 
 #[derive(Debug)]
 pub struct BufferChunk {

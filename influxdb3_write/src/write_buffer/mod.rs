@@ -22,7 +22,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use data_types::{ChunkId, ChunkOrder, ColumnType, PartitionHashId};
+use data_types::{ChunkId, ChunkOrder, ColumnType};
 use datafusion::{
     catalog::Session, common::DataFusionError, datasource::object_store::ObjectStoreUrl,
 };
@@ -807,8 +807,7 @@ pub fn parquet_chunk_from_file(
     // older file stays correctly ordered under a later, longer sort key.
     sort_key: Option<SortKey>,
 ) -> ParquetChunk {
-    let partition_key = data_types::PartitionKey::from(parquet_file.chunk_time.to_string());
-    let partition_id = PartitionHashId::new(data_types::TableId::new(0), &partition_key);
+    let partition_id = crate::chunk::query_chunk_partition_id();
 
     let chunk_stats = create_chunk_statistics(
         Some(parquet_file.row_count as usize),

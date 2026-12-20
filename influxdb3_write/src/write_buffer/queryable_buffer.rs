@@ -169,11 +169,10 @@ impl QueryableBuffer {
             .map_err(|e| DataFusionError::Execution(format!("error getting batches {e}")))?;
 
         let mut chunks: Vec<Arc<dyn QueryChunk>> = Vec::with_capacity(partitioned.len());
-        for (gen_time, buffered) in partitioned {
-            let partition_id = PartitionHashId::new(
-                data_types::TableId::new(table_def.table_id.get() as i64),
-                &PartitionKey::from(gen_time.to_string()),
-            );
+        for (_gen_time, buffered) in partitioned {
+            // The same id as the parquet chunks: a buffered row and a persisted
+            // row for one primary key must be deduplicated together.
+            let partition_id = crate::chunk::query_chunk_partition_id();
             // Snapshotting (frozen, pre-persist) batches rank strictly below
             // live batches: an overwrite arriving while a snapshot's parquet
             // files are being written lands in a live chunk and must win
