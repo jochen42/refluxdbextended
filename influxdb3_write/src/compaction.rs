@@ -335,6 +335,9 @@ pub struct CompactionService {
     merge_candidates: parking_lot::Mutex<HashMap<MergeGroupKey, iox_time::Time>>,
     /// The newest gen1 chunk of each table, as it was last seen.
     open_chunks: parking_lot::Mutex<HashMap<(DbId, TableId), OpenChunk>>,
+    /// The id of the last manifest that this process published. Held while a
+    /// manifest is published (see `publish_compaction`).
+    last_published: tokio::sync::Mutex<Option<String>>,
 }
 
 /// A group of overlapping files of one table: the ids of its compacted files,
@@ -373,6 +376,7 @@ impl CompactionService {
             cycle_count: std::sync::atomic::AtomicU64::new(0),
             merge_candidates: parking_lot::Mutex::new(HashMap::new()),
             open_chunks: parking_lot::Mutex::new(HashMap::new()),
+            last_published: tokio::sync::Mutex::new(None),
             time_provider,
             shutdown_token,
             metrics: CompactionMetrics::new(&metric_registry),
@@ -1217,17 +1221,13 @@ impl CompactionService {
             vec![None]
         };
 
-        let compaction_id = Uuid::now_v7().to_string();
         let mut new_files = Vec::with_capacity(windows.len());
         for window in windows {
             let data = self.run_compaction_plan(&job, window).await?;
-            // The file of a job with one output has the name of the compaction.
-            // The files of a job with one output for each window get a name of
-            // their own: two short windows can have the same directory.
-            let file_name = match window {
-                Some(_) => Uuid::now_v7().to_string(),
-                None => compaction_id.clone(),
-            };
+            // Each file has a name of its own: two short windows can have the
+            // same directory. The name is not the id of the manifest; that id
+            // is made when the manifest is published.
+            let file_name = Uuid::now_v7().to_string();
             if let Some(file) = self.write_compacted_file(&job, data, &file_name).await? {
                 new_files.push(file);
             }
@@ -1247,7 +1247,7 @@ impl CompactionService {
             });
         }
         // Publish: persist the manifest, update in-memory state, then delete inputs.
-        self.publish_compaction(&job, &new_files, &job.files, &compaction_id)
+        self.publish_compaction(&job, &new_files, &job.files)
             .await?;
 
         let total_output_size: u64 = new_files.iter().map(|f| f.size_bytes).sum();
@@ -1466,7 +1466,6 @@ impl CompactionService {
         job: &CompactionJob,
         new_files: &[ParquetFile],
         old_files: &[ParquetFile],
-        compaction_id: &str,
     ) -> Result<()> {
         // Build the manifest. snapshot/wal sequence numbers are unused for compaction
         // manifests (separate path, separate counter); set them to 0.
@@ -1489,6 +1488,24 @@ impl CompactionService {
             .extend(old_files.iter().cloned());
         snapshot.removed_files = removed;
 
+        // One manifest at a time, with an id that is made here and is higher
+        // than every id before it. A consumer reads the manifests with an id
+        // above the last one it applied. Jobs run at the same time, and with
+        // an id from the start of a job a long job would publish a manifest
+        // with a lower id after a short job published a higher one: a consumer
+        // that read in between would never apply the manifest of the long
+        // job. It would keep the job's input files, which are deleted later.
+        let mut last_published = self.last_published.lock().await;
+        let mut id = Uuid::now_v7().to_string();
+        while last_published
+            .as_deref()
+            .is_some_and(|last| id.as_str() <= last)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            id = Uuid::now_v7().to_string();
+        }
+        let compaction_id = id.as_str();
+
         self.persister
             .persist_compaction_snapshot(compaction_id, &snapshot)
             .await
@@ -1503,6 +1520,8 @@ impl CompactionService {
                 warn!(%e, "failed to publish compaction manifest to shared inventory");
             }
         }
+        *last_published = Some(id.clone());
+        drop(last_published);
 
         // Manifest is durable: now update in-memory state.
         let any_arc = self.write_buffer.persisted_files();

@@ -417,7 +417,12 @@ A cycle (`compaction.rs`):
    plan **merges** rather than full-sorts. Output is one Parquet file whose
    `chunk_time` is computed over the **true** min/max of all rows
    (`write_compacted_file`, `:793`).
-4. **Publish** (`publish_compaction`, `:844`): see below.
+4. **Publish** (`publish_compaction`): see below. The id of a manifest is made
+   here, not at the start of the job, and one manifest is published at a time.
+   Thus ids rise in the order of publication. A consumer reads the manifests
+   with an id above the last one it applied; with an id from the start of a
+   job, a long job would publish a lower id after a short job published a
+   higher one, and a consumer that read in between would never apply it.
 
 ```mermaid
 sequenceDiagram
