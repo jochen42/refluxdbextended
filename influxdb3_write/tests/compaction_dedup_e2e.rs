@@ -12,6 +12,7 @@
 //! `ParquetFileId::new` increments a global counter that other tests assert on.
 
 use arrow::array::RecordBatch;
+use futures_util::StreamExt;
 use influxdb3_cache::distinct_cache::DistinctCacheProvider;
 use influxdb3_cache::last_cache::LastCacheProvider;
 use influxdb3_catalog::catalog::Catalog;
@@ -19,6 +20,7 @@ use influxdb3_shutdown::ShutdownManager;
 use influxdb3_types::DatabaseName;
 use influxdb3_wal::WalConfig;
 use influxdb3_write::compaction::{CompactionConfig, CompactionService};
+use influxdb3_write::paths::CompactionInfoFilePath;
 use influxdb3_write::persister::Persister;
 use influxdb3_write::write_buffer::{WriteBufferImpl, WriteBufferImplArgs};
 use influxdb3_write::{Bufferer, ChunkContainer, ChunkFilter, Precision, WriteBuffer};
@@ -102,6 +104,14 @@ fn values_in(batch: &RecordBatch, column: &str) -> usize {
     col.len() - col.null_count()
 }
 
+/// A clock for the compactor that is past the time of every row of the tests.
+/// A window goes up to its generation only when its time is past.
+fn compaction_clock() -> Arc<dyn iox_time::TimeProvider> {
+    Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(
+        1_000_000_000_000_000,
+    )))
+}
+
 /// Run every compaction job the service finds now. Returns the number of jobs.
 async fn compact(service: &CompactionService) -> usize {
     let jobs = service.identify_compaction_jobs().await.unwrap();
@@ -115,7 +125,6 @@ async fn compact(service: &CompactionService) -> usize {
 /// The parts of a node that writes, compacts and answers queries.
 struct TestEnv {
     object_store: Arc<dyn ObjectStore>,
-    time_provider: Arc<dyn iox_time::TimeProvider>,
     catalog: Arc<Catalog>,
     persister: Arc<Persister>,
     metric_registry: Arc<Registry>,
@@ -192,7 +201,6 @@ async fn setup() -> TestEnv {
 
     TestEnv {
         object_store,
-        time_provider,
         catalog,
         persister,
         metric_registry,
@@ -213,6 +221,7 @@ async fn writes_for_one_key_are_one_row() {
     overlapping_files_are_merged_into_files_that_do_not_overlap().await;
     a_merge_waits_and_a_late_file_does_not_start_the_wait_again().await;
     a_compacted_file_of_an_old_version_is_written_again().await;
+    manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publication().await;
 }
 
 /// A row in the buffer and a row in a parquet file for one primary key are one
@@ -247,7 +256,6 @@ async fn a_buffered_write_and_a_persisted_write_for_one_key_are_one_row() {
 async fn two_writes_for_one_key_are_one_row_before_and_after_compaction() {
     let TestEnv {
         object_store,
-        time_provider,
         catalog,
         persister,
         metric_registry,
@@ -258,8 +266,8 @@ async fn two_writes_for_one_key_are_one_row_before_and_after_compaction() {
 
     let mut gen_durations = HashMap::new();
     gen_durations.insert(1, Duration::from_nanos(1));
-    gen_durations.insert(2, Duration::from_nanos(1));
-    gen_durations.insert(3, Duration::from_nanos(1));
+    gen_durations.insert(2, Duration::from_nanos(100));
+    gen_durations.insert(3, Duration::from_nanos(100_000));
     let compaction_service = CompactionService::new(
         CompactionConfig {
             enabled: true,
@@ -284,14 +292,15 @@ async fn two_writes_for_one_key_are_one_row_before_and_after_compaction() {
         Arc::clone(&persister),
         Arc::clone(&executor),
         Arc::clone(&object_store),
-        Arc::clone(&time_provider),
+        compaction_clock(),
         ShutdownManager::new_testing().register("test"),
         Arc::clone(&metric_registry),
     );
 
-    // Step 1: five keys with field a, each in its own gen1 file. All are in the
-    // gen1 chunk that starts at 0.
-    for ts in [10, 20, 30, 40, 50] {
+    // Step 1: five keys with field a in the gen2 window [100, 200), each in
+    // its own gen1 file, and one key in a later window. All are in the gen1
+    // chunk that starts at 0.
+    for ts in [110, 120, 130, 140, 150, 250] {
         write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
     }
     let table_id = catalog
@@ -302,39 +311,40 @@ async fn two_writes_for_one_key_are_one_row_before_and_after_compaction() {
         .table_id;
     assert_ne!(table_id.get(), 0);
     let files = write_buffer.persisted_files().get_files(db_id, table_id);
-    assert!(files.len() >= 2, "expected gen1 files, got {}", files.len());
+    assert_eq!(files.len(), 6, "expected gen1 files");
     assert!(files.iter().all(|f| f.chunk_time == 0));
 
-    // Step 2: gen1 -> gen2. The output starts at t=10, so its chunk time is 10,
-    // not 0.
+    // Step 2: the window [100, 200) is over, its files become one gen2 file.
+    // Its chunk time is 100, not 0.
     assert_eq!(compact(&compaction_service).await, 1);
     let files = write_buffer.persisted_files().get_files(db_id, table_id);
-    assert_eq!(files.len(), 1, "one gen2 file");
-    assert!(files[0].path.contains("/gen2/"));
-    assert_ne!(files[0].chunk_time, 0);
+    assert_eq!(files.len(), 2, "one gen2 file and the gen1 file at 250");
+    let gen2: Vec<_> = files.iter().filter(|f| f.path.contains("/gen2/")).collect();
+    assert_eq!(gen2.len(), 1);
+    assert_eq!(gen2[0].row_count, 5);
+    assert_ne!(gen2[0].chunk_time, 0);
 
     // Step 3: field b for four of the five keys, in new gen1 files (chunk time 0).
-    for ts in [20, 30, 40, 50] {
+    for ts in [120, 130, 140, 150] {
         write_and_snapshot(&write_buffer, &format!("{TABLE} b=2i {ts}")).await;
     }
     let batch = read_table(&write_buffer, &catalog, &executor).await;
     assert_eq!(
         batch.num_rows(),
-        5,
+        6,
         "gen2 file and later gen1 files: one row per key"
     );
-    assert_eq!(values_in(&batch, "a"), 5);
+    assert_eq!(values_in(&batch, "a"), 6);
     assert_eq!(values_in(&batch, "b"), 4);
 
     // Step 4: field c for one key, left in the buffer.
-    write_no_snapshot(&write_buffer, &format!("{TABLE} c=3i 30")).await;
+    write_no_snapshot(&write_buffer, &format!("{TABLE} c=3i 130")).await;
     let batch = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(batch.num_rows(), 5, "buffer and parquet: one row per key");
+    assert_eq!(batch.num_rows(), 6, "buffer and parquet: one row per key");
     assert_eq!(values_in(&batch, "c"), 1);
 
     // Step 5: compact until nothing is left to do. The later gen1 files become
-    // a second gen2 file with a different chunk time, then the two gen2 files
-    // become one gen3 file.
+    // a second gen2 file in the same window.
     if let Some((snapshot_done, _details, permit)) = write_buffer.wal().force_flush_buffer().await {
         snapshot_done.await.expect("snapshot did not complete");
         drop(permit);
@@ -345,15 +355,33 @@ async fn two_writes_for_one_key_are_one_row_before_and_after_compaction() {
         assert!(rounds < 10, "compaction does not settle");
     }
     let files = write_buffer.persisted_files().get_files(db_id, table_id);
+    assert_eq!(
+        files.iter().filter(|f| f.path.contains("/gen2/")).count(),
+        2,
+        "files: {files:?}"
+    );
+    let batch = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(batch.num_rows(), 6, "two gen2 files: one row per key");
+
+    // Step 6: a key in the next gen3 window. The gen3 window [0, 100000) is
+    // over, and all its files become one gen3 file.
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i 150000")).await;
+    let mut rounds = 0;
+    while compact(&compaction_service).await > 0 {
+        rounds += 1;
+        assert!(rounds < 10, "compaction does not settle");
+    }
+    let files = write_buffer.persisted_files().get_files(db_id, table_id);
+    assert_eq!(files.len(), 2, "one gen3 file and the gen1 file at 150000");
     let rows_in_files: u64 = files.iter().map(|f| f.row_count).sum();
     assert_eq!(
-        rows_in_files, 5,
+        rows_in_files, 7,
         "compaction merged the rows of each key; files: {files:?}"
     );
 
     let batch = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(batch.num_rows(), 5, "after compaction: one row per key");
-    assert_eq!(values_in(&batch, "a"), 5);
+    assert_eq!(batch.num_rows(), 7, "after compaction: one row per key");
+    assert_eq!(values_in(&batch, "a"), 7);
     assert_eq!(values_in(&batch, "b"), 4);
     assert_eq!(values_in(&batch, "c"), 1);
 }
@@ -384,7 +412,6 @@ fn a_at(batch: &RecordBatch, time: i64) -> Option<i64> {
 async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
     let TestEnv {
         object_store,
-        time_provider,
         catalog,
         persister,
         metric_registry,
@@ -395,8 +422,8 @@ async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
 
     let mut gen_durations = HashMap::new();
     gen_durations.insert(1, Duration::from_nanos(1));
-    gen_durations.insert(2, Duration::from_nanos(1));
-    gen_durations.insert(3, Duration::from_nanos(1));
+    gen_durations.insert(2, Duration::from_nanos(100));
+    gen_durations.insert(3, Duration::from_nanos(100_000));
     let compaction_service = CompactionService::new(
         CompactionConfig {
             enabled: true,
@@ -421,14 +448,14 @@ async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
         Arc::clone(&persister),
         Arc::clone(&executor),
         Arc::clone(&object_store),
-        Arc::clone(&time_provider),
+        compaction_clock(),
         ShutdownManager::new_testing().register("test"),
         Arc::clone(&metric_registry),
     );
 
-    // First values for the keys 20 to 50, compacted to one gen2 file that
-    // starts at 20.
-    for ts in [20, 30, 40, 50] {
+    // First values for the keys 20 to 50 and a key in a later gen2 window.
+    // The keys 20 to 50 become one gen2 file.
+    for ts in [20, 30, 40, 50, 150] {
         write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
     }
     assert_eq!(compact(&compaction_service).await, 1);
@@ -439,30 +466,56 @@ async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
         .unwrap()
         .table_id;
     let files = write_buffer.persisted_files().get_files(db_id, table_id);
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].min_time, 20);
+    assert_eq!(files.len(), 2);
+    let gen2: Vec<_> = files.iter().filter(|f| f.path.contains("/gen2/")).collect();
+    assert_eq!(gen2.len(), 1);
+    assert_eq!((gen2[0].min_time, gen2[0].max_time), (20, 50));
 
     // A new key at 10 and a new value for the key 30, in later gen1 files.
     write_and_snapshot(&write_buffer, &format!("{TABLE} a=9i 10")).await;
     write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 30")).await;
 
     let batch = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(batch.num_rows(), 5);
+    assert_eq!(batch.num_rows(), 6);
     assert_eq!(a_at(&batch, 30), Some(2), "query: the later write wins");
 
-    // The two gen1 files become a gen2 file that starts at 10, before the
-    // first gen2 file. Then the two gen2 files become one gen3 file.
+    // The two gen1 files become a second gen2 file that starts at 10, before
+    // the first gen2 file.
     let mut rounds = 0;
     while compact(&compaction_service).await > 0 {
         rounds += 1;
         assert!(rounds < 10, "compaction does not settle");
     }
     let files = write_buffer.persisted_files().get_files(db_id, table_id);
-    assert_eq!(files.len(), 1, "one file after the compactions: {files:?}");
-    assert_eq!(files[0].row_count, 5);
+    assert_eq!(
+        files.iter().filter(|f| f.path.contains("/gen2/")).count(),
+        2,
+        "files: {files:?}"
+    );
+    let batch = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(batch.num_rows(), 6);
+    assert_eq!(
+        a_at(&batch, 30),
+        Some(2),
+        "two gen2 files: the later write wins"
+    );
+
+    // A key in the next gen3 window: the two gen2 files and the gen1 file at
+    // 150 become one gen3 file.
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i 150000")).await;
+    let mut rounds = 0;
+    while compact(&compaction_service).await > 0 {
+        rounds += 1;
+        assert!(rounds < 10, "compaction does not settle");
+    }
+    let files = write_buffer.persisted_files().get_files(db_id, table_id);
+    assert_eq!(files.len(), 2, "files after the compactions: {files:?}");
+    let gen3: Vec<_> = files.iter().filter(|f| f.path.contains("/gen3/")).collect();
+    assert_eq!(gen3.len(), 1);
+    assert_eq!(gen3[0].row_count, 6);
 
     let batch = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(batch.num_rows(), 5);
+    assert_eq!(batch.num_rows(), 7);
     assert_eq!(
         a_at(&batch, 30),
         Some(2),
@@ -477,7 +530,6 @@ async fn the_later_write_of_a_field_wins_before_and_after_compaction() {
 async fn overlapping_files_are_merged_into_files_that_do_not_overlap() {
     let TestEnv {
         object_store,
-        time_provider,
         catalog,
         persister,
         metric_registry,
@@ -493,7 +545,7 @@ async fn overlapping_files_are_merged_into_files_that_do_not_overlap() {
         Arc::clone(&persister),
         Arc::clone(&executor),
         Arc::clone(&object_store),
-        Arc::clone(&time_provider),
+        compaction_clock(),
         ShutdownManager::new_testing().register("test"),
         Arc::clone(&metric_registry),
     );
@@ -509,19 +561,25 @@ async fn overlapping_files_are_merged_into_files_that_do_not_overlap() {
         files
     };
 
-    // Four rows in four windows of gen2, compacted to one gen2 file.
-    for ts in [20, 130, 240, 350] {
+    // Two rows in each of the gen2 windows [0, 100) and [100, 200), and one
+    // row in a later window: one gen2 file for each of the two windows.
+    for ts in [20, 40, 130, 160, 350] {
         write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
     }
-    assert_eq!(compact(&compaction_service).await, 1);
-    assert_eq!(files().len(), 1);
-    assert_eq!((files()[0].min_time, files()[0].max_time), (20, 350));
-
-    // A late row inside the range of the gen2 file, with a new value, and a
-    // late row before it.
-    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 240")).await;
-    write_and_snapshot(&write_buffer, &format!("{TABLE} a=9i 10")).await;
+    assert_eq!(compact(&compaction_service).await, 2);
     assert_eq!(files().len(), 3);
+    assert_eq!((files()[1].min_time, files()[1].max_time), (130, 160));
+
+    // A late file with a new value for the key 160 and a new key at 240: it
+    // overlaps the second gen2 file and reaches into the window [200, 300).
+    // And a late row before the first gen2 file, which overlaps nothing.
+    write_and_snapshot(
+        &write_buffer,
+        &format!("{TABLE} a=2i 160\n{TABLE} a=2i 240"),
+    )
+    .await;
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=9i 10")).await;
+    assert_eq!(files().len(), 5);
 
     // One job: the gen2 file and the gen1 file that overlaps it.
     assert_eq!(compact(&compaction_service).await, 1);
@@ -534,12 +592,12 @@ async fn overlapping_files_are_merged_into_files_that_do_not_overlap() {
         ranges,
         vec![
             (10, 10, 1),
-            (20, 20, 1),
-            (130, 130, 1),
+            (20, 40, 2),
+            (130, 160, 2),
             (240, 240, 1),
             (350, 350, 1)
         ],
-        "one file for each window with rows, and the gen1 file that overlapped nothing"
+        "one file for each window with rows, and the files that overlapped nothing"
     );
     for pair in after.windows(2) {
         assert!(
@@ -549,15 +607,16 @@ async fn overlapping_files_are_merged_into_files_that_do_not_overlap() {
     }
     assert_eq!(
         after.iter().filter(|f| f.path.contains("/gen2/")).count(),
-        4
+        3
     );
 
     let batch = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(batch.num_rows(), 5);
-    assert_eq!(a_at(&batch, 240), Some(2), "the late write wins");
+    assert_eq!(batch.num_rows(), 7);
+    assert_eq!(a_at(&batch, 160), Some(2), "the late write wins");
     assert_eq!(a_at(&batch, 130), Some(1));
 
-    // Nothing overlaps any more: no further merge.
+    // Nothing overlaps any more: no further merge. The late row at 10 is
+    // alone in its window and stays.
     assert_eq!(compact(&compaction_service).await, 0);
 }
 
@@ -595,7 +654,6 @@ fn merge_config(quiet: Duration) -> CompactionConfig {
 async fn a_merge_waits_and_a_late_file_does_not_start_the_wait_again() {
     let TestEnv {
         object_store,
-        time_provider: _,
         catalog,
         persister,
         metric_registry,
@@ -603,7 +661,9 @@ async fn a_merge_waits_and_a_late_file_does_not_start_the_wait_again() {
         write_buffer,
     } = setup().await;
     let db_id = catalog.db_name_to_id(DB).unwrap();
-    let clock = Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(0)));
+    let clock = Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(
+        1_000_000_000_000_000,
+    )));
     let compaction_service = CompactionService::new(
         merge_config(Duration::from_secs(600)),
         Arc::clone(&catalog),
@@ -628,36 +688,36 @@ async fn a_merge_waits_and_a_late_file_does_not_start_the_wait_again() {
             .len()
     };
 
-    for ts in [20, 130, 240, 350] {
+    for ts in [20, 40, 130, 160, 350] {
         write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
     }
-    assert_eq!(compact(&compaction_service).await, 1);
-    assert_eq!(file_count(), 1);
-
-    // Two late rows inside the gen2 file. They are two gen1 files that span a
-    // gen2 window, but they wait for the merge.
-    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 130")).await;
-    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 240")).await;
-    assert_eq!(compact(&compaction_service).await, 0);
+    assert_eq!(compact(&compaction_service).await, 2);
     assert_eq!(file_count(), 3);
 
-    // Five minutes later a third late row comes.
-    clock.inc(Duration::from_secs(300));
-    write_and_snapshot(&write_buffer, &format!("{TABLE} a=3i 350")).await;
+    // Two late rows inside the gen2 file of the window [100, 200). They are
+    // two gen1 files in a window that is over, but they wait for the merge.
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 130")).await;
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=2i 160")).await;
     assert_eq!(compact(&compaction_service).await, 0);
-    assert_eq!(file_count(), 4);
+    assert_eq!(file_count(), 5);
+
+    // Five minutes later a third late row comes for the same gen2 file.
+    clock.inc(Duration::from_secs(300));
+    write_and_snapshot(&write_buffer, &format!("{TABLE} a=3i 150")).await;
+    assert_eq!(compact(&compaction_service).await, 0);
+    assert_eq!(file_count(), 6);
 
     // Ten minutes after the first late row: one merge with all of them.
     clock.inc(Duration::from_secs(300));
     assert_eq!(compact(&compaction_service).await, 1);
-    assert_eq!(file_count(), 4, "one gen2 file for each window");
+    assert_eq!(file_count(), 3, "the merged gen2 file took the late files");
 
     let batch = read_table(&write_buffer, &catalog, &executor).await;
-    assert_eq!(batch.num_rows(), 4);
+    assert_eq!(batch.num_rows(), 6);
     assert_eq!(a_at(&batch, 20), Some(1));
     assert_eq!(a_at(&batch, 130), Some(2));
-    assert_eq!(a_at(&batch, 240), Some(2));
-    assert_eq!(a_at(&batch, 350), Some(3));
+    assert_eq!(a_at(&batch, 150), Some(3));
+    assert_eq!(a_at(&batch, 160), Some(2));
     assert_eq!(compact(&compaction_service).await, 0);
 }
 
@@ -669,7 +729,6 @@ async fn a_merge_waits_and_a_late_file_does_not_start_the_wait_again() {
 async fn a_compacted_file_of_an_old_version_is_written_again() {
     let TestEnv {
         object_store,
-        time_provider: _,
         catalog,
         persister,
         metric_registry,
@@ -781,4 +840,83 @@ async fn a_compacted_file_of_an_old_version_is_written_again() {
     // starts later with the same time.
     assert_eq!(compact(&rewriting).await, 0);
     assert_eq!(compact(&service(Some(seconds(2_000)))).await, 0);
+}
+
+/// Two jobs run at the same time: a long job that starts first and a short job
+/// that publishes first. A querier applies the manifests with an id above the
+/// last id it applied. Thus the manifest that is published later must have the
+/// higher id; if not, a querier that reads between the two never applies it.
+async fn manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publication() {
+    let TestEnv {
+        object_store,
+        catalog,
+        persister,
+        metric_registry,
+        executor,
+        write_buffer,
+    } = setup().await;
+
+    let mut gen_durations = HashMap::new();
+    gen_durations.insert(1, Duration::from_nanos(1));
+    gen_durations.insert(2, Duration::from_nanos(100));
+    gen_durations.insert(3, Duration::from_nanos(100_000));
+    let compaction_service = CompactionService::new(
+        CompactionConfig {
+            enabled: true,
+            interval: Duration::from_secs(1),
+            max_files_per_run: 100,
+            min_files_for_compaction: 2,
+            max_concurrent_compactions: 4,
+            generation_durations: gen_durations,
+            delete_grace: Duration::ZERO,
+            keep_generations_trailing_window: Duration::ZERO,
+            cold_gc_enabled: false,
+            cold_gc_max_deletes_per_run: 5000,
+            consumer_convergence: None,
+            checkpoint_every_n_cycles: 0,
+            claim_ttl: Duration::from_secs(60),
+            gen1_open_chunk_grace: None,
+            merge_overlaps_after: None,
+            rewrite_compacted_before: None,
+        },
+        Arc::clone(&catalog),
+        Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+        Arc::clone(&persister),
+        Arc::clone(&executor),
+        Arc::clone(&object_store),
+        compaction_clock(),
+        ShutdownManager::new_testing().register("test"),
+        Arc::clone(&metric_registry),
+    );
+
+    // 40 files in the gen2 window [0, 100), 2 files in the window [100, 200),
+    // and one row in a later window.
+    for ts in (10..50).chain([110, 120, 250]) {
+        write_and_snapshot(&write_buffer, &format!("{TABLE} a=1i {ts}")).await;
+    }
+    let mut jobs = compaction_service.identify_compaction_jobs().await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    let short = jobs.pop().unwrap();
+    let long = jobs.pop().unwrap();
+    assert_eq!((long.files.len(), short.files.len()), (40, 2));
+    let (long, short) = tokio::join!(
+        compaction_service.execute_compaction_job(long),
+        compaction_service.execute_compaction_job(short),
+    );
+    long.unwrap();
+    short.unwrap();
+
+    let dir = CompactionInfoFilePath::dir(persister.node_identifier_prefix());
+    let mut list = object_store.list(Some(dir.as_ref()));
+    let mut manifests = Vec::new();
+    while let Some(item) = list.next().await {
+        let meta = item.unwrap();
+        manifests.push((meta.last_modified, meta.location.to_string()));
+    }
+    assert_eq!(manifests.len(), 2);
+    manifests.sort();
+    assert!(
+        manifests[0].1 < manifests[1].1,
+        "the manifest that was published later has the lower id: {manifests:?}"
+    );
 }

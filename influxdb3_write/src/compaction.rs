@@ -792,6 +792,7 @@ impl CompactionService {
         // cycle takes only a few of the files to write again, and the
         // compaction of new files goes on between them.
         let mut rewrites_left = self.config.max_concurrent_compactions.max(1);
+        let now_ns = self.time_provider.now().timestamp_nanos();
 
         // Get all databases and tables
         let databases = self.catalog.list_db_schema();
@@ -813,6 +814,9 @@ impl CompactionService {
 
                 // The files by generation, without the gen1 files of a chunk
                 // that can still receive rows.
+                // The start of the table's newest file: there are rows at
+                // this time or later.
+                let newest_start = files.iter().map(|f| f.min_time).max();
                 let mut files_by_generation: BTreeMap<u8, Vec<ParquetFile>> = BTreeMap::new();
                 for file in files {
                     let generation = self.get_file_generation(&file)?;
@@ -870,39 +874,31 @@ impl CompactionService {
                     continue;
                 }
 
-                // Check each generation level for compaction opportunities
-                for (current_gen, files) in files_by_generation.iter() {
-                    if files.len() < self.config.min_files_for_compaction {
-                        continue;
-                    }
-
-                    // Check if we can compact to the next generation
-                    if let Some(next_gen) = self.get_next_generation(*current_gen) {
-                        if let Some(target_duration) =
-                            self.config.generation_durations.get(&next_gen)
-                        {
-                            // Check if files span the target duration
-                            if self.can_compact_to_generation(files, *target_duration) {
-                                for chunk in chunk_files_for_jobs(
-                                    files.clone(),
-                                    self.config.max_files_per_run,
-                                ) {
-                                    jobs.push(CompactionJob {
-                                        database_id: db_schema.id,
-                                        database_name: Arc::clone(&db_schema.name),
-                                        table_id: table_def.table_id,
-                                        table_name: Arc::clone(&table_def.table_name),
-                                        source_generation: *current_gen,
-                                        target_generation: next_gen,
-                                        files: chunk,
-                                        schema: table_def.schema.clone(),
-                                        sort_key: table_def.sort_key.clone(),
-                                        split_by_target_window: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                // The files of each window that is over go up to the
+                // generation of that window.
+                let Some(newest_start) = newest_start else {
+                    continue;
+                };
+                for job in window_jobs(
+                    &files_by_generation,
+                    &self.config.generation_durations,
+                    newest_start,
+                    now_ns,
+                    self.config.min_files_for_compaction,
+                    self.config.max_files_per_run,
+                ) {
+                    jobs.push(CompactionJob {
+                        database_id: db_schema.id,
+                        database_name: Arc::clone(&db_schema.name),
+                        table_id: table_def.table_id,
+                        table_name: Arc::clone(&table_def.table_name),
+                        source_generation: job.lowest_generation,
+                        target_generation: job.highest_generation,
+                        files: job.files,
+                        schema: table_def.schema.clone(),
+                        sort_key: table_def.sort_key.clone(),
+                        split_by_target_window: job.split_by_target_window,
+                    });
                 }
             }
         }
@@ -1213,7 +1209,14 @@ impl CompactionService {
                         job.target_generation
                     )
                 })?;
-            target_windows(&job.files, target_duration)
+            let higher: Vec<Duration> = self
+                .config
+                .generation_durations
+                .iter()
+                .filter(|(generation, _)| **generation > job.target_generation)
+                .map(|(_, duration)| *duration)
+                .collect();
+            target_windows(&job.files, target_duration, &higher)
                 .into_iter()
                 .map(Some)
                 .collect()
@@ -1698,26 +1701,6 @@ impl CompactionService {
         Ok(1)
     }
 
-    fn get_next_generation(&self, current_gen: u8) -> Option<u8> {
-        if current_gen < 5 {
-            Some(current_gen + 1)
-        } else {
-            None
-        }
-    }
-
-    fn can_compact_to_generation(&self, files: &[ParquetFile], target_duration: Duration) -> bool {
-        if files.len() < self.config.min_files_for_compaction {
-            return false;
-        }
-
-        let min_time = files.iter().map(|f| f.min_time).min().unwrap_or(0);
-        let max_time = files.iter().map(|f| f.max_time).max().unwrap_or(0);
-        let span = (max_time - min_time).max(0) as u64;
-
-        Duration::from_nanos(span) >= target_duration
-    }
-
     /// `{host}/dbs/{db}-{db_id}/{table}-{table_id}/gen{N}/{YYYY-MM-DD}/{HH-MM}/{compaction_id}.parquet`
     fn compacted_file_path(
         &self,
@@ -2059,9 +2042,17 @@ fn compacted_at_millis(path: &str) -> Option<i64> {
 }
 
 /// The windows `[start, end)` of `duration` that the files reach into, in time
-/// order. A window that no file reaches into is left out.
-fn target_windows(files: &[ParquetFile], duration: Duration) -> Vec<(i64, i64)> {
-    let nanos = (duration.as_nanos().min(i64::MAX as u128) as i64).max(1);
+/// order. A window that no file reaches into is left out. A window is cut
+/// where a window of one of the `higher` durations starts (a week that reaches
+/// over the start of a 30 day window is two windows), so that a file of this
+/// generation is in one window of every higher generation.
+fn target_windows(
+    files: &[ParquetFile],
+    duration: Duration,
+    higher: &[Duration],
+) -> Vec<(i64, i64)> {
+    let as_nanos = |d: &Duration| (d.as_nanos().min(i64::MAX as u128) as i64).max(1);
+    let nanos = as_nanos(&duration);
     let mut starts = std::collections::BTreeSet::new();
     for file in files {
         let mut start = file.min_time.div_euclid(nanos).saturating_mul(nanos);
@@ -2073,10 +2064,113 @@ fn target_windows(files: &[ParquetFile], duration: Duration) -> Vec<(i64, i64)> 
             }
         }
     }
-    starts
-        .into_iter()
-        .map(|start| (start, start.saturating_add(nanos)))
-        .collect()
+    let mut windows = Vec::with_capacity(starts.len());
+    for start in starts {
+        let end = start.saturating_add(nanos);
+        let mut cuts = std::collections::BTreeSet::new();
+        for higher in higher.iter().map(as_nanos).filter(|h| *h > nanos) {
+            // The first start of a higher window after `start`.
+            let mut cut = start
+                .div_euclid(higher)
+                .saturating_add(1)
+                .saturating_mul(higher);
+            while cut < end {
+                cuts.insert(cut);
+                match cut.checked_add(higher) {
+                    Some(next) => cut = next,
+                    None => break,
+                }
+            }
+        }
+        let mut from = start;
+        for cut in cuts {
+            if files.iter().any(|f| f.max_time >= from && f.min_time < cut) {
+                windows.push((from, cut));
+            }
+            from = cut;
+        }
+        if files.iter().any(|f| f.max_time >= from && f.min_time < end) {
+            windows.push((from, end));
+        }
+    }
+    windows
+}
+
+/// The jobs that bring a table's files up to higher generations.
+///
+/// A window of a generation is over when the table has rows in a later window
+/// and the time of the window is past. Then the files of all lower generations
+/// that start in the window become one file of the window's generation. The
+/// highest generation goes first: when a day and its last six hours are over
+/// at the same time, the files of these hours go into the file of the day at
+/// once.
+///
+/// A window that is not over keeps its files as they are, so one window does
+/// not get a new file with every compaction cycle. This holds also for a
+/// backfill (the window that it fills is long past, but it is the newest of
+/// the table) and for rows with a time in the future (the table has rows in a
+/// later window, but the time of the window is not past).
+///
+/// Files that overlap in time stay in one job, the job of the window in which
+/// the first of them starts. A window with fewer than `min_files` files is
+/// left alone; its files go up with a higher window.
+fn window_jobs(
+    files_by_generation: &BTreeMap<u8, Vec<ParquetFile>>,
+    durations: &HashMap<u8, Duration>,
+    newest_start: i64,
+    now_ns: i64,
+    min_files: usize,
+    max_files: usize,
+) -> Vec<MergeGroup> {
+    let mut targets: Vec<(u8, Duration)> = durations
+        .iter()
+        .filter(|(generation, _)| **generation > 1)
+        .map(|(generation, duration)| (*generation, *duration))
+        .collect();
+    targets.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+
+    let mut taken: std::collections::HashSet<ParquetFileId> = std::collections::HashSet::new();
+    let mut jobs = Vec::new();
+    for (target, duration) in targets {
+        let nanos = (duration.as_nanos().min(i64::MAX as u128) as i64).max(1);
+        let mut generations: HashMap<ParquetFileId, u8> = HashMap::new();
+        let mut lower: Vec<ParquetFile> = Vec::new();
+        for (generation, files) in files_by_generation.range(..target) {
+            for file in files.iter().filter(|f| !taken.contains(&f.id)) {
+                generations.insert(file.id, *generation);
+                lower.push(file.clone());
+            }
+        }
+        lower.sort_by_key(|f| (f.min_time, f.max_time));
+
+        let mut by_window: BTreeMap<i64, Vec<ParquetFile>> = BTreeMap::new();
+        for group in overlap_groups(lower) {
+            let window = group[0].min_time.div_euclid(nanos);
+            by_window.entry(window).or_default().extend(group);
+        }
+        for (window, files) in by_window {
+            let Some(end) = window.checked_add(1).and_then(|w| w.checked_mul(nanos)) else {
+                continue;
+            };
+            let over = end <= newest_start && end <= now_ns;
+            if !over || files.len() < min_files.max(1) {
+                continue;
+            }
+            for files in chunk_files_for_jobs(files, max_files) {
+                taken.extend(files.iter().map(|f| f.id));
+                jobs.push(MergeGroup {
+                    lowest_generation: files.iter().map(|f| generations[&f.id]).min().unwrap_or(1),
+                    highest_generation: target,
+                    // A file of an old version can reach over more windows
+                    // than one job should write.
+                    split_by_target_window: merge_window_count(&files, duration)
+                        <= MAX_MERGE_WINDOWS,
+                    files,
+                });
+            }
+        }
+    }
+    jobs
 }
 
 /// Group files, sorted by `min_time`, so that two files whose time ranges
@@ -2268,25 +2362,170 @@ mod tests {
         );
     }
 
+    /// Hours as gen1, six hours as gen2, a day as gen3.
+    fn hour_day_durations() -> HashMap<u8, Duration> {
+        HashMap::from([
+            (1, Duration::from_secs(3600)),
+            (2, Duration::from_secs(6 * 3600)),
+            (3, Duration::from_secs(24 * 3600)),
+        ])
+    }
+
+    /// The jobs as (lowest generation, target generation, file ids).
+    fn job_ids(jobs: &[MergeGroup]) -> Vec<(u8, u8, Vec<u64>)> {
+        jobs.iter()
+            .map(|job| {
+                let mut ids: Vec<u64> = job.files.iter().map(|f| f.id.as_u64()).collect();
+                ids.sort();
+                (job.lowest_generation, job.highest_generation, ids)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn window_jobs_take_the_files_of_a_window_that_is_over() {
+        let h = 3_600_000_000_000i64;
+        let durations = hour_day_durations();
+        // One gen1 file for each of the hours 0 to 6.
+        let gen1: Vec<ParquetFile> = (0..7)
+            .map(|i| file_with_range(i as u64 + 1, i * h, i * h, i * h + h - 1))
+            .collect();
+        let files = BTreeMap::from([(1u8, gen1.clone())]);
+        let jobs = |files: &BTreeMap<u8, Vec<ParquetFile>>, newest: i64, now: i64| {
+            job_ids(&window_jobs(files, &durations, newest, now, 2, 100))
+        };
+
+        // The table has rows in hour 6: the window of the hours 0 to 5 is over.
+        assert_eq!(
+            jobs(&files, 6 * h, 7 * h),
+            vec![(1, 2, vec![1, 2, 3, 4, 5, 6])]
+        );
+        // No rows after hour 5 yet: the window is the newest and stays, also
+        // when its time is long past (a backfill).
+        let no_later = BTreeMap::from([(1u8, gen1[..6].to_vec())]);
+        assert!(jobs(&no_later, 5 * h, 1000 * h).is_empty());
+        // Rows in hour 6, but it is 03:00: the rows have a time in the future.
+        assert!(jobs(&files, 6 * h, 3 * h).is_empty());
+        // One file in the window: it is left alone.
+        let one = BTreeMap::from([(1u8, vec![gen1[2].clone(), gen1[6].clone()])]);
+        assert!(jobs(&one, 6 * h, 7 * h).is_empty());
+    }
+
+    #[test]
+    fn window_jobs_take_the_highest_window_that_is_over() {
+        let h = 3_600_000_000_000i64;
+        let durations = hour_day_durations();
+        let compacted = |id: u64, generation: u8, from: i64, to: i64| {
+            let mut file = file_with_range(id, from, from, to - 1);
+            file.path = format!("n/dbs/d-1/t-2/gen{generation}/x/{id}.parquet").into();
+            file
+        };
+        // Day 0: gen2 files for the hours 0 to 18, gen1 files for 18 to 24.
+        // Day 1: one gen1 file in hour 24.
+        let gen2 = vec![
+            compacted(1, 2, 0, 6 * h),
+            compacted(2, 2, 6 * h, 12 * h),
+            compacted(3, 2, 12 * h, 18 * h),
+        ];
+        let mut gen1: Vec<ParquetFile> = (18..25)
+            .map(|i| file_with_range(i as u64, i * h, i * h, i * h + h - 1))
+            .collect();
+        let files = BTreeMap::from([(1u8, gen1.clone()), (2u8, gen2.clone())]);
+
+        // The day and its last six hours are over together: one job to gen3
+        // with all files of the day, no job to gen2.
+        assert_eq!(
+            job_ids(&window_jobs(&files, &durations, 24 * h, 25 * h, 2, 100)),
+            vec![(1, 3, vec![1, 2, 3, 18, 19, 20, 21, 22, 23])]
+        );
+
+        // The day is not over (no rows in day 1), the hours 18 to 23 neither.
+        gen1.pop();
+        let files = BTreeMap::from([(1u8, gen1.clone()), (2u8, gen2.clone())]);
+        assert!(window_jobs(&files, &durations, 23 * h, 25 * h, 2, 100).is_empty());
+
+        // A late file for hour 2 that overlaps nothing, after the day went
+        // up to gen3: it is alone in each of its windows and stays.
+        let gen3 = vec![compacted(1, 3, 0, 24 * h)];
+        let late = file_with_range(40, 2 * h, 2 * h + 5, 2 * h + 6);
+        let files = BTreeMap::from([
+            (
+                1u8,
+                vec![late, file_with_range(41, 30 * h, 30 * h, 30 * h + 1)],
+            ),
+            (3u8, gen3),
+        ]);
+        assert!(window_jobs(&files, &durations, 30 * h, 31 * h, 2, 100).is_empty());
+    }
+
+    #[test]
+    fn window_jobs_keep_overlapping_files_in_one_job() {
+        let h = 3_600_000_000_000i64;
+        let durations = hour_day_durations();
+        // The files 1 and 2 are in the window of the hours 0 to 5. File 3
+        // starts there and reaches into the next window, where file 4
+        // overlaps it. Files 5 and 6 are in the next window, file 7 after it.
+        let files = BTreeMap::from([(
+            1u8,
+            vec![
+                file_with_range(1, 0, 0, h),
+                file_with_range(2, 0, 2 * h, 3 * h),
+                file_with_range(3, 0, 5 * h, 6 * h + 10),
+                file_with_range(4, 0, 6 * h + 5, 6 * h + 20),
+                file_with_range(5, 0, 7 * h, 8 * h),
+                file_with_range(6, 0, 9 * h, 10 * h),
+                file_with_range(7, 0, 12 * h, 12 * h + 1),
+            ],
+        )]);
+        assert_eq!(
+            job_ids(&window_jobs(&files, &durations, 12 * h, 13 * h, 2, 100)),
+            vec![(1, 2, vec![1, 2, 3, 4]), (1, 2, vec![5, 6])]
+        );
+    }
+
     #[test]
     fn target_windows_cover_the_files_and_nothing_else() {
         // One file from 5 to 25 and one from 61 to 62, windows of 10.
         let files = vec![file_with_range(1, 0, 5, 25), file_with_range(2, 0, 61, 62)];
         assert_eq!(
-            target_windows(&files, Duration::from_nanos(10)),
+            target_windows(&files, Duration::from_nanos(10), &[]),
             vec![(0, 10), (10, 20), (20, 30), (60, 70)]
         );
         // A file that ends on the first instant of a window reaches into it.
         assert_eq!(
-            target_windows(&[file_with_range(1, 0, 5, 10)], Duration::from_nanos(10)),
+            target_windows(
+                &[file_with_range(1, 0, 5, 10)],
+                Duration::from_nanos(10),
+                &[]
+            ),
             vec![(0, 10), (10, 20)]
         );
         // Times before the epoch round down.
         assert_eq!(
-            target_windows(&[file_with_range(1, 0, -5, -1)], Duration::from_nanos(10)),
+            target_windows(
+                &[file_with_range(1, 0, -5, -1)],
+                Duration::from_nanos(10),
+                &[]
+            ),
             vec![(-10, 0)]
         );
-        assert!(target_windows(&[], Duration::from_nanos(10)).is_empty());
+        assert!(target_windows(&[], Duration::from_nanos(10), &[]).is_empty());
+
+        // A week that reaches over the start of a 30 day window is cut there.
+        let day = 24 * 3600 * 1_000_000_000i64;
+        let week = Duration::from_secs(7 * 24 * 3600);
+        let month = Duration::from_secs(30 * 24 * 3600);
+        let file = file_with_range(1, 0, 28 * day, 35 * day - 1);
+        assert_eq!(
+            target_windows(&[file.clone()], week, &[month]),
+            vec![(28 * day, 30 * day), (30 * day, 35 * day)]
+        );
+        // No rows after the cut: one window.
+        let file = file_with_range(1, 0, 28 * day, 29 * day);
+        assert_eq!(
+            target_windows(&[file], week, &[month]),
+            vec![(28 * day, 30 * day)]
+        );
     }
 
     #[test]

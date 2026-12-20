@@ -86,7 +86,9 @@ async fn compaction_publishes_and_replaces_files() {
     catalog.create_database(db_name).await.unwrap();
     let db_id = catalog.db_name_to_id(db_name).unwrap();
 
-    for (i, ts) in [10u64, 20, 30, 40, 50].iter().enumerate() {
+    // Five rows in the gen2 window [0, 100) and one in a later window, so
+    // that the first window is over.
+    for (i, ts) in [10u64, 20, 30, 40, 50, 150].iter().enumerate() {
         let lp = format!("{table_name} value={i} {ts}");
         write_buffer
             .write_lp(
@@ -119,7 +121,7 @@ async fn compaction_publishes_and_replaces_files() {
 
     let mut gen_durations = HashMap::new();
     gen_durations.insert(1, Duration::from_nanos(1));
-    gen_durations.insert(2, Duration::from_nanos(1));
+    gen_durations.insert(2, Duration::from_nanos(100));
     // The compactor reads parquet through DataFusion, which resolves
     // iox://influxdb3/ via the executor runtime's object store registry.
     let compaction_executor = Arc::new(Executor::new_testing());
@@ -159,7 +161,10 @@ async fn compaction_publishes_and_replaces_files() {
         Arc::clone(&persister),
         compaction_executor,
         Arc::clone(&object_store),
-        Arc::clone(&time_provider),
+        // Past the time of the rows: a window goes up only when its time is past.
+        Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(
+            1_000_000_000_000_000,
+        ))) as Arc<dyn iox_time::TimeProvider>,
         ShutdownManager::new_testing().register("test"),
         Arc::clone(&metric_registry),
     );

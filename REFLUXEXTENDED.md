@@ -400,10 +400,19 @@ configurable window.
 
 A cycle (`compaction.rs`):
 
-1. **Identify jobs** (`identify_compaction_jobs`, `:477`): for each table, group
-   live files by generation; a generation with ≥ `min_files_for_compaction`
-   files whose span reaches the next generation's window is eligible to compact
-   gen*N* → gen*N+1* (capped at gen5).
+1. **Identify jobs** (`identify_compaction_jobs`, `window_jobs`): for each
+   table, a window of gen2–gen5 that is **over** takes the files of all lower
+   generations that start in it and writes one file of its generation. A window
+   is over when the table has rows in a later window and the time of the window
+   is past. The highest window that is over goes first, so the files of a day's
+   last six hours go into the day's file at once. A window that is not over
+   keeps its files: the newest window of a table (also in a backfill) and a
+   window in the future wait. A window with fewer than
+   `min_files_for_compaction` lower files is left alone; its files go up with a
+   higher window. Files that overlap in time stay in one job. Before this, two
+   kinds of jobs write files again in place (same generation): groups of
+   overlapping files (`--compaction-merge-overlaps-after`) and files of old
+   versions (`--compaction-rewrite-files-before`).
 2. **Claim** (`acquire_claim`, `:1062`): write
    `_compactor/claims/<db>-<table>-genX-to-genY.claim` with `PutMode::Create`.
    Success → this compactor owns that table's job; `AlreadyExists` with a fresh
@@ -414,9 +423,11 @@ A cycle (`compaction.rs`):
 3. **Execute** (`execute_compaction_job`, `:627`): wrap inputs as chunks with
    their declared sort key, build a `ReorgPlanner::compact_plan`, run it through
    DataFusion. Because the inputs are already sorted by the table sort key, the
-   plan **merges** rather than full-sorts. Output is one Parquet file whose
-   `chunk_time` is computed over the **true** min/max of all rows
-   (`write_compacted_file`, `:793`).
+   plan **merges** rather than full-sorts. Output is one Parquet file for
+   each window of the target generation that the inputs reach into, cut also
+   where a window of a higher generation starts (a week that reaches over the
+   start of a 30 day window becomes two files). The plan runs once for each
+   window, so memory holds one window at a time (`write_compacted_file`).
 4. **Publish** (`publish_compaction`): see below. The id of a manifest is made
    here, not at the start of the job, and one manifest is published at a time.
    Thus ids rise in the order of publication. A consumer reads the manifests
