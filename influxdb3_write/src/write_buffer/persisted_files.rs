@@ -278,14 +278,19 @@ impl PersistedFiles {
 
     /// Garbage-collect removed-file tombstones against the current high-water
     /// marks. Called by the inventory poller after each fold tick.
+    ///
+    /// `wal_file_high_water` is `node_id -> highest wal_file_sequence_number
+    /// of a folded WAL snapshot`. It is not the snapshot sequence number: a
+    /// gen1 tombstone carries the WAL file number from the name of its file,
+    /// and the snapshot number of the same writer is much lower.
     pub fn gc_tombstones(
         &self,
-        wal_high_water: &std::collections::HashMap<String, u64>,
+        wal_file_high_water: &std::collections::HashMap<String, u64>,
         compactions_high_water: Option<&str>,
     ) {
         self.inner
             .write()
-            .gc_tombstones(wal_high_water, compactions_high_water);
+            .gc_tombstones(wal_file_high_water, compactions_high_water);
     }
 
     /// Snapshot the live removed-file tombstones for persistence in a
@@ -546,7 +551,8 @@ const MAX_EVICTION_TOMBSTONES: usize = 200_000;
 /// mark passes the point at which any manifest could re-add the file.
 #[derive(Debug, Clone)]
 pub(crate) enum TombstoneGc {
-    /// Writer gen1 file. Drop once `wal_high_water[node_id] >= wal_seq` — that
+    /// Writer gen1 file. `wal_seq` is the WAL file number in the name of the
+    /// file. Drop once `wal_file_high_water[node_id] >= wal_seq` — that
     /// WAL snapshot can no longer be re-folded, so it can't re-add the file.
     WalSeq { node_id: String, wal_seq: u64 },
     /// Compactor gen2+ file. Drop once `compactions_high_water >= removing_id`
@@ -745,12 +751,12 @@ impl Inner {
     /// write-once, so a stale tombstone could only suppress a deleted file).
     fn gc_tombstones(
         &mut self,
-        wal_high_water: &std::collections::HashMap<String, u64>,
+        wal_file_high_water: &std::collections::HashMap<String, u64>,
         compactions_high_water: Option<&str>,
     ) {
         self.removed_tombstones.retain(|_path, gc| match gc {
             TombstoneGc::WalSeq { node_id, wal_seq } => {
-                wal_high_water.get(node_id).copied().unwrap_or(0) < *wal_seq
+                wal_file_high_water.get(node_id).copied().unwrap_or(0) < *wal_seq
             }
             TombstoneGc::Compaction { removing_id } => {
                 // Keep until the compaction high-water reaches the removing id;

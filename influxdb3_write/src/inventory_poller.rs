@@ -35,6 +35,9 @@ pub struct InventoryPollerArgs {
     pub catalog: Arc<Catalog>,
     pub interval: Duration,
     pub initial_wal_watermarks: HashMap<String, u64>,
+    /// `node_id -> highest WAL file sequence number` that the snapshots
+    /// loaded at start cover. See [`InventoryWatermarks::wal_files`].
+    pub initial_wal_file_watermarks: HashMap<String, u64>,
     pub initial_compaction_watermark: Option<String>,
     pub shutdown: ShutdownToken,
     /// When present, the poller notifies the WAL tail of each persisted
@@ -68,6 +71,13 @@ pub struct InventoryPollerArgs {
 pub struct InventoryWatermarks {
     /// `node_id -> highest folded snapshot_sequence_number`.
     pub wal: HashMap<String, u64>,
+    /// `node_id -> highest wal_file_sequence_number of a folded snapshot`.
+    ///
+    /// This is not the same number as `wal`: a writer has one snapshot for
+    /// many WAL files, so the WAL file number is much higher than the snapshot
+    /// number. The name of a gen1 file and its tombstone carry the WAL file
+    /// number, so tombstones are dropped against this map, not against `wal`.
+    pub wal_files: HashMap<String, u64>,
     /// Highest folded compaction id (ULID), or `None`.
     pub compaction: Option<String>,
 }
@@ -77,9 +87,14 @@ impl InventoryWatermarks {
     /// sane marks before the first poll tick republishes them.
     pub fn shared(
         wal: HashMap<String, u64>,
+        wal_files: HashMap<String, u64>,
         compaction: Option<String>,
     ) -> SharedInventoryWatermarks {
-        Arc::new(parking_lot::RwLock::new(Self { wal, compaction }))
+        Arc::new(parking_lot::RwLock::new(Self {
+            wal,
+            wal_files,
+            compaction,
+        }))
     }
 }
 
@@ -140,6 +155,7 @@ async fn run(args: InventoryPollerArgs) {
         catalog,
         interval,
         initial_wal_watermarks,
+        initial_wal_file_watermarks,
         initial_compaction_watermark,
         shutdown,
         wal_tail,
@@ -152,8 +168,14 @@ async fn run(args: InventoryPollerArgs) {
 
     let metrics = PollerMetrics::new(&metric_registry);
     let mut wal_cursors = initial_wal_watermarks;
+    let mut wal_file_cursors = initial_wal_file_watermarks;
     let mut compaction_cursor = initial_compaction_watermark;
     let cancel = shutdown.clone_cancellation_token();
+
+    // Drop the tombstones that the state loaded at start already covers. A
+    // tick does this only when it applies something new; a node without new
+    // manifests would keep all the tombstones of the checkpoint it loaded.
+    persisted_files.gc_tombstones(&wal_file_cursors, compaction_cursor.as_deref());
 
     // Liveness heartbeat, decoupled from fold work. A poll tick can spend
     // minutes folding a backlog under backfill; the heartbeat used to be written
@@ -204,6 +226,7 @@ async fn run(args: InventoryPollerArgs) {
             &persisted_files,
             &catalog,
             &mut wal_cursors,
+            &mut wal_file_cursors,
             &mut compaction_cursor,
             wal_tail.as_deref(),
         )
@@ -243,6 +266,7 @@ async fn run(args: InventoryPollerArgs) {
                 if let Some(out) = &watermarks_out {
                     *out.write() = InventoryWatermarks {
                         wal: wal_cursors.clone(),
+                        wal_files: wal_file_cursors.clone(),
                         compaction: compaction_cursor.clone(),
                     };
                 }
@@ -274,6 +298,7 @@ async fn tick(
     persisted_files: &PersistedFiles,
     catalog: &Catalog,
     wal_cursors: &mut HashMap<String, u64>,
+    wal_file_cursors: &mut HashMap<String, u64>,
     compaction_cursor: &mut Option<String>,
     wal_tail: Option<&WalTailBuffer>,
 ) -> Result<TickSummary, crate::shared_inventory::InventoryError> {
@@ -329,6 +354,8 @@ async fn tick(
         if seq > *entry {
             *entry = seq;
         }
+        let files = wal_file_cursors.entry(node.to_string()).or_insert(0);
+        *files = (*files).max(wal_seq);
         if let Some(tail) = wal_tail {
             tail.evict_up_to(&node, wal_seq);
         }
@@ -362,7 +389,10 @@ async fn tick(
     // Drop removed-file tombstones whose source WAL snapshot the high-water has
     // now passed (it can no longer be re-folded, so it can never re-add the
     // file). Bounds tombstone memory; rides this tick's advanced cursors.
-    persisted_files.gc_tombstones(wal_cursors, compaction_cursor.as_deref());
+    // A gen1 tombstone carries a WAL file number, so it is compared with the
+    // WAL file cursor. Compared with the snapshot cursor, which is much
+    // lower, no tombstone was ever dropped.
+    persisted_files.gc_tombstones(wal_file_cursors, compaction_cursor.as_deref());
 
     Ok(applied)
 }
@@ -414,12 +444,14 @@ mod tests {
             .await
             .unwrap();
         let mut wal_cursors: HashMap<String, u64> = HashMap::new();
+        let mut wal_file_cursors: HashMap<String, u64> = HashMap::new();
         let mut comp_cursor: Option<String> = None;
         let n = tick(
             &inv,
             &persisted,
             &catalog,
             &mut wal_cursors,
+            &mut wal_file_cursors,
             &mut comp_cursor,
             None,
         )
@@ -434,6 +466,7 @@ mod tests {
             &persisted,
             &catalog,
             &mut wal_cursors,
+            &mut wal_file_cursors,
             &mut comp_cursor,
             None,
         )
@@ -450,6 +483,7 @@ mod tests {
             &persisted,
             &catalog,
             &mut wal_cursors,
+            &mut wal_file_cursors,
             &mut comp_cursor,
             None,
         )
@@ -482,6 +516,7 @@ mod tests {
             catalog: Arc::clone(&catalog),
             interval: Duration::from_millis(20),
             initial_wal_watermarks: HashMap::new(),
+            initial_wal_file_watermarks: HashMap::new(),
             initial_compaction_watermark: None,
             shutdown: token,
             wal_tail: None,
@@ -529,6 +564,7 @@ mod tests {
             catalog: Arc::clone(&catalog),
             interval: Duration::from_secs(3600),
             initial_wal_watermarks: HashMap::new(),
+            initial_wal_file_watermarks: HashMap::new(),
             initial_compaction_watermark: None,
             shutdown: shutdown_mgr.register("test"),
             wal_tail: None,
@@ -573,6 +609,7 @@ mod tests {
             // Deliberately long: the heartbeat must not be tied to poll ticks.
             interval: Duration::from_secs(3600),
             initial_wal_watermarks: HashMap::new(),
+            initial_wal_file_watermarks: HashMap::new(),
             initial_compaction_watermark: Some("019ec000".to_string()),
             shutdown: shutdown_mgr.register("test"),
             wal_tail: None,
@@ -614,7 +651,7 @@ mod tests {
         let inv = SharedInventory::new(object_store.clone());
         let persisted = Arc::new(PersistedFiles::new(None));
         let catalog = Catalog::new_in_memory("test").await.unwrap();
-        let watermarks = InventoryWatermarks::shared(HashMap::new(), None);
+        let watermarks = InventoryWatermarks::shared(HashMap::new(), HashMap::new(), None);
         let shutdown_mgr = ShutdownManager::new_testing();
 
         inv.publish_wal_snapshot("w1", &snap("w1", 7, "a.parquet"))
@@ -627,6 +664,7 @@ mod tests {
             catalog: Arc::clone(&catalog),
             interval: Duration::from_millis(20),
             initial_wal_watermarks: HashMap::new(),
+            initial_wal_file_watermarks: HashMap::new(),
             initial_compaction_watermark: None,
             shutdown: shutdown_mgr.register("test"),
             wal_tail: None,
@@ -648,6 +686,118 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(got, Some(7), "poller should publish w1 high-water = 7");
+
+        shutdown_mgr.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    /// A gen1 tombstone carries the WAL file number from the name of its
+    /// file. A writer has one snapshot for many WAL files, so its snapshot
+    /// number is much lower than its WAL file number. The poller must drop a
+    /// tombstone when it has folded a snapshot that covers the WAL file of
+    /// the tombstone. When it compared the tombstone with the snapshot number,
+    /// no tombstone was dropped, and the checkpoints kept every gen1 file
+    /// that compaction ever replaced.
+    #[tokio::test]
+    async fn drops_gen1_tombstones_at_or_below_the_folded_wal_file_number() {
+        let object_store = Arc::new(InMemory::new());
+        let inv = SharedInventory::new(object_store.clone());
+        let persisted = Arc::new(PersistedFiles::new(None));
+        let catalog = Catalog::new_in_memory("test").await.unwrap();
+        let watermarks = InventoryWatermarks::shared(HashMap::new(), HashMap::new(), None);
+        let shutdown_mgr = ShutdownManager::new_testing();
+
+        // Two tombstones of writer w1, for the WAL files 1800 and 2500.
+        let below = "w1/dbs/1/0/2026-01-10/09-00/0000001800.parquet".to_string();
+        let above = "w1/dbs/1/0/2026-01-10/09-00/0000002500.parquet".to_string();
+        persisted.seed_tombstones(vec![(below, 1800), (above, 2500)], vec![]);
+        assert_eq!(persisted.tombstone_count(), 2);
+
+        // Snapshot number 3 of w1 covers the WAL files up to 2000.
+        let mut s = snap("w1", 3, "w1/dbs/1/0/2026-01-10/09-00/0000002000.parquet");
+        s.wal_file_sequence_number = WalFileSequenceNumber::new(2000);
+        inv.publish_wal_snapshot("w1", &s).await.unwrap();
+
+        let handle = spawn(InventoryPollerArgs {
+            inventory: inv.clone(),
+            persisted_files: Arc::clone(&persisted),
+            catalog: Arc::clone(&catalog),
+            interval: Duration::from_millis(20),
+            initial_wal_watermarks: HashMap::new(),
+            initial_wal_file_watermarks: HashMap::new(),
+            initial_compaction_watermark: None,
+            shutdown: shutdown_mgr.register("test"),
+            wal_tail: None,
+            metric_registry: Arc::new(metric::Registry::default()),
+            first_tick_ready: None,
+            watermarks_out: Some(Arc::clone(&watermarks)),
+            heartbeat_node_id: None,
+            time_provider: Arc::new(iox_time::SystemProvider::new()),
+        });
+
+        for _ in 0..200 {
+            if watermarks.read().wal.get("w1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The two cursors are different numbers.
+        assert_eq!(watermarks.read().wal.get("w1"), Some(&3));
+        assert_eq!(watermarks.read().wal_files.get("w1"), Some(&2000));
+        // The tombstone for WAL file 1800 is dropped; the one for 2500 stays,
+        // because a snapshot that lists its file can still come.
+        assert_eq!(persisted.tombstone_count(), 1);
+        let (gen1, _) = persisted.tombstones_for_checkpoint();
+        assert_eq!(gen1.len(), 1);
+        assert_eq!(gen1[0].1, 2500);
+
+        shutdown_mgr.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    /// A node loads the tombstones of the checkpoint at start. It drops the
+    /// ones that the loaded snapshots cover when the poller starts, also when
+    /// the inventory has nothing new for it.
+    #[tokio::test]
+    async fn drops_the_tombstones_that_the_state_loaded_at_start_covers() {
+        let object_store = Arc::new(InMemory::new());
+        let inv = SharedInventory::new(object_store.clone());
+        let persisted = Arc::new(PersistedFiles::new(None));
+        let catalog = Catalog::new_in_memory("test").await.unwrap();
+        let shutdown_mgr = ShutdownManager::new_testing();
+
+        let below = "w1/dbs/1/0/2026-01-10/09-00/0000001800.parquet".to_string();
+        let above = "w1/dbs/1/0/2026-01-10/09-00/0000002500.parquet".to_string();
+        persisted.seed_tombstones(vec![(below, 1800), (above, 2500)], vec![]);
+
+        // The snapshots loaded at start cover the WAL files of w1 up to 2000.
+        // The inventory is empty: no tick applies anything.
+        let handle = spawn(InventoryPollerArgs {
+            inventory: inv.clone(),
+            persisted_files: Arc::clone(&persisted),
+            catalog: Arc::clone(&catalog),
+            interval: Duration::from_millis(20),
+            initial_wal_watermarks: HashMap::from([("w1".to_string(), 3)]),
+            initial_wal_file_watermarks: HashMap::from([("w1".to_string(), 2000)]),
+            initial_compaction_watermark: None,
+            shutdown: shutdown_mgr.register("test"),
+            wal_tail: None,
+            metric_registry: Arc::new(metric::Registry::default()),
+            first_tick_ready: None,
+            watermarks_out: None,
+            heartbeat_node_id: None,
+            time_provider: Arc::new(iox_time::SystemProvider::new()),
+        });
+
+        for _ in 0..200 {
+            if persisted.tombstone_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (gen1, _) = persisted.tombstones_for_checkpoint();
+        assert_eq!(gen1.len(), 1);
+        assert_eq!(gen1[0].1, 2500);
 
         shutdown_mgr.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;

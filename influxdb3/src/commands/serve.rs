@@ -2137,6 +2137,7 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
         matches!(config.mode, NodeMode::Compactor).then(|| {
             influxdb3_write::inventory_poller::InventoryWatermarks::shared(
                 write_buffer_impl.initial_wal_watermarks(),
+                write_buffer_impl.initial_wal_file_watermarks(),
                 write_buffer_impl.initial_compaction_watermark(),
             )
         });
@@ -2166,6 +2167,7 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
                     catalog: Arc::clone(&catalog),
                     interval: inventory_poll_interval,
                     initial_wal_watermarks: write_buffer_impl.initial_wal_watermarks(),
+                    initial_wal_file_watermarks: write_buffer_impl.initial_wal_file_watermarks(),
                     initial_compaction_watermark: write_buffer_impl.initial_compaction_watermark(),
                     shutdown: shutdown_manager.register("inventory_poller"),
                     wal_tail: wal_tail_buffer.clone(),

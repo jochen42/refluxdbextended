@@ -24,7 +24,7 @@ use futures_util::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjPath;
 use object_store_utils::{AdaptiveGetExt, AdaptivePutExt};
-use observability_deps::tracing::{debug, warn};
+use observability_deps::tracing::{debug, info, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -63,6 +63,16 @@ fn compaction_entry(compaction_id: &str) -> ObjPath {
 fn checkpoint_dir() -> ObjPath {
     ObjPath::from(format!("{SHARED_INVENTORY_PREFIX}/checkpoint"))
 }
+
+/// The number of newest checkpoints that stay in the store. A loader reads
+/// only the newest one. Two more stay, so that a loader that has listed the
+/// directory still finds the checkpoint it picked when newer ones are written
+/// before it reads.
+const CHECKPOINTS_TO_KEEP: usize = 3;
+
+/// The most old checkpoints that one checkpoint write deletes. A store that
+/// has many old checkpoints from earlier versions gets clean in some writes.
+const MAX_CHECKPOINT_DELETES_PER_WRITE: usize = 500;
 
 fn checkpoint_entry(checkpoint_id: &str) -> ObjPath {
     ObjPath::from(format!(
@@ -202,7 +212,62 @@ impl SharedInventory {
         }
         .await;
         self.record_publish("checkpoint", result.is_ok());
+        if result.is_ok() {
+            self.prune_checkpoints().await;
+        }
         result
+    }
+
+    /// Delete old checkpoints: all but the newest `CHECKPOINTS_TO_KEEP`, the
+    /// oldest first, at most `MAX_CHECKPOINT_DELETES_PER_WRITE` in one call.
+    /// A loader reads only the newest checkpoint, so the old ones are of no
+    /// use; before this, nothing deleted them. An error here does not fail
+    /// the checkpoint write: the next write tries again.
+    async fn prune_checkpoints(&self) {
+        let dir = checkpoint_dir();
+        let mut paths = Vec::new();
+        let mut listing = self.object_store.list(Some(&dir));
+        while let Some(item) = listing.next().await {
+            match item {
+                Ok(meta) => paths.push(meta.location),
+                Err(e) => {
+                    warn!(%e, "cannot list the inventory checkpoints; old ones are not deleted");
+                    return;
+                }
+            }
+        }
+        drop(listing);
+        if paths.len() <= CHECKPOINTS_TO_KEEP {
+            return;
+        }
+        // The name is a UUID v7, so the order of the names is the order of time.
+        paths.sort_unstable();
+        paths.truncate(paths.len() - CHECKPOINTS_TO_KEEP);
+        paths.truncate(MAX_CHECKPOINT_DELETES_PER_WRITE);
+
+        let results: Vec<_> = futures_util::stream::iter(paths.into_iter().map(|path| {
+            let object_store = Arc::clone(&self.object_store);
+            async move {
+                match object_store.delete(&path).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
+                    Err(e) => {
+                        warn!(%path, %e, "cannot delete an old inventory checkpoint");
+                        false
+                    }
+                }
+            }
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await;
+        let deleted = results.iter().filter(|ok| **ok).count();
+        if deleted > 0 {
+            info!(
+                deleted,
+                kept = CHECKPOINTS_TO_KEEP,
+                "deleted old inventory checkpoints"
+            );
+        }
     }
 
     /// Publish this consumer's convergence position so the compactor can gate
@@ -389,7 +454,13 @@ impl SharedInventory {
         // Track watermarks so a downstream poller can start from here without
         // re-fetching anything we already saw.
         let mut wal_watermarks = since_per_node;
-        let mut wal_file_watermarks: HashMap<String, u64> = HashMap::new();
+        // Start from the mark of the checkpoint: when no snapshot is above the
+        // checkpoint, the loaded snapshots say nothing about the WAL files
+        // that the checkpoint covers.
+        let mut wal_file_watermarks: HashMap<String, u64> = checkpoint
+            .as_ref()
+            .map(|cp| cp.wal_file_high_water.clone())
+            .unwrap_or_default();
         for s in &wal_snapshots {
             let entry = wal_watermarks.entry(s.node_id.to_string()).or_insert(0);
             let seq = s.snapshot_sequence_number.as_u64();
@@ -451,6 +522,13 @@ impl SharedInventory {
 pub struct Checkpoint {
     /// `node_id -> highest snapshot_sequence_number included`
     pub wal_high_water: std::collections::HashMap<String, u64>,
+    /// `node_id -> highest wal_file_sequence_number of an included snapshot`.
+    /// The WAL file number is not the snapshot number: one snapshot covers
+    /// many WAL files. The name of a gen1 file and its tombstone carry the
+    /// WAL file number. Empty in checkpoints written before this field
+    /// existed.
+    #[serde(default)]
+    pub wal_file_high_water: std::collections::HashMap<String, u64>,
     /// Highest compaction ULID included, or `None` if no compactions yet.
     pub compactions_high_water: Option<String>,
     /// Materialized state: every live file, encoded as a single synthetic
@@ -460,7 +538,8 @@ pub struct Checkpoint {
     pub merged_snapshot: PersistedSnapshot,
     /// Removed-file tombstones for writer gen1 files carried forward as
     /// `(path, wal_seq)`: gen1 files a folded compaction removed but whose
-    /// adding WAL snapshot may still be re-folded above `wal_high_water`. A
+    /// adding WAL snapshot may still be re-folded above `wal_high_water`
+    /// (`wal_seq` is a WAL file number, above `wal_file_high_water`). A
     /// loader seeds these so it suppresses re-adds whose removal manifest sits
     /// below the high-water and is never replayed. Defaulted for backward
     /// compatibility with checkpoints written before this field existed.
@@ -757,6 +836,7 @@ mod tests {
         let inv = SharedInventory::new(Arc::new(InMemory::new()));
         let cp = Checkpoint {
             wal_high_water: [("node-a".to_string(), 5u64)].into_iter().collect(),
+            wal_file_high_water: [("node-a".to_string(), 4_711u64)].into_iter().collect(),
             compactions_high_water: Some("01ABC".to_string()),
             merged_snapshot: snap_with("checkpoint", 0, "merged/file.parquet"),
             tombstones: Vec::new(),
@@ -774,6 +854,7 @@ mod tests {
     fn checkpoint_tombstones_round_trip_and_backcompat() {
         let cp = Checkpoint {
             wal_high_water: [("node-a".to_string(), 5u64)].into_iter().collect(),
+            wal_file_high_water: Default::default(),
             compactions_high_water: None,
             merged_snapshot: snap_with("checkpoint", 0, "merged.parquet"),
             tombstones: vec![(
@@ -799,6 +880,8 @@ mod tests {
         let parsed: Checkpoint = serde_json::from_value(legacy).unwrap();
         assert!(parsed.tombstones.is_empty());
         assert!(parsed.compaction_tombstones.is_empty());
+        // The same JSON has no `wal_file_high_water` field either.
+        assert!(parsed.wal_file_high_water.is_empty());
     }
 
     #[tokio::test]
@@ -838,6 +921,74 @@ mod tests {
         assert_eq!(state.wal_file_watermarks.get("node-b"), Some(&3));
     }
 
+    /// A node that starts when no snapshot is above the checkpoint gets the
+    /// WAL file mark from the checkpoint. A snapshot above the checkpoint
+    /// raises it.
+    #[tokio::test]
+    async fn load_full_state_takes_wal_file_watermarks_from_the_checkpoint() {
+        let inv = SharedInventory::new(Arc::new(InMemory::new()));
+        let mut s = snap_with("node-a", 5, "node-a/5.parquet");
+        s.wal_file_sequence_number = WalFileSequenceNumber::new(9_000);
+        inv.publish_wal_snapshot("node-a", &s).await.unwrap();
+        let cp = Checkpoint {
+            wal_high_water: [("node-a".to_string(), 5u64)].into_iter().collect(),
+            wal_file_high_water: [("node-a".to_string(), 9_000u64)].into_iter().collect(),
+            compactions_high_water: None,
+            merged_snapshot: snap_with("checkpoint", 0, "node-a/5.parquet"),
+            tombstones: Vec::new(),
+            compaction_tombstones: Vec::new(),
+        };
+        inv.write_checkpoint(&cp).await.unwrap();
+
+        let state = inv.load_full_state().await.unwrap();
+        assert!(state.wal_snapshots.is_empty());
+        assert_eq!(state.wal_file_watermarks.get("node-a"), Some(&9_000));
+
+        let mut s = snap_with("node-a", 6, "node-a/6.parquet");
+        s.wal_file_sequence_number = WalFileSequenceNumber::new(9_700);
+        inv.publish_wal_snapshot("node-a", &s).await.unwrap();
+        let state = inv.load_full_state().await.unwrap();
+        assert_eq!(state.wal_snapshots.len(), 1);
+        assert_eq!(state.wal_file_watermarks.get("node-a"), Some(&9_700));
+    }
+
+    /// Each checkpoint write deletes the old checkpoints and keeps the newest
+    /// ones. A loader reads the newest.
+    #[tokio::test]
+    async fn write_checkpoint_keeps_only_the_newest_checkpoints() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let inv = SharedInventory::new(Arc::clone(&object_store));
+        let mut ids = Vec::new();
+        for i in 0..7u64 {
+            let cp = Checkpoint {
+                wal_high_water: [("node-a".to_string(), i)].into_iter().collect(),
+                wal_file_high_water: Default::default(),
+                compactions_high_water: None,
+                merged_snapshot: snap_with("checkpoint", 0, "merged.parquet"),
+                tombstones: Vec::new(),
+                compaction_tombstones: Vec::new(),
+            };
+            ids.push(inv.write_checkpoint(&cp).await.unwrap());
+            // The id is a UUID v7: a new millisecond gives a higher id.
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let mut left = Vec::new();
+        let mut listing = object_store.list(Some(&checkpoint_dir()));
+        while let Some(item) = listing.next().await {
+            left.push(item.unwrap().location);
+        }
+        left.sort_unstable();
+        let newest: Vec<ObjPath> = ids[ids.len() - CHECKPOINTS_TO_KEEP..]
+            .iter()
+            .map(|id| checkpoint_entry(id))
+            .collect();
+        assert_eq!(left, newest);
+
+        let loaded = inv.load_latest_checkpoint().await.unwrap().unwrap();
+        assert_eq!(loaded.wal_high_water.get("node-a"), Some(&6));
+    }
+
     #[tokio::test]
     async fn checkpoint_skips_wal_entries_at_or_below_high_water() {
         let inv = SharedInventory::new(Arc::new(InMemory::new()));
@@ -851,6 +1002,7 @@ mod tests {
         }
         let cp = Checkpoint {
             wal_high_water: [("node-a".to_string(), 3u64)].into_iter().collect(),
+            wal_file_high_water: Default::default(),
             compactions_high_water: None,
             merged_snapshot: snap_with("checkpoint", 0, "merged.parquet"),
             tombstones: Vec::new(),

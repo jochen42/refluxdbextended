@@ -372,8 +372,23 @@ A `Checkpoint` (`shared_inventory.rs:425`) holds:
 - `merged_snapshot` — a synthetic `PersistedSnapshot` listing **every live
   file** (`snapshot_all()`), with an **empty** `removed_files` (it encodes only
   "what is alive", no tombstones).
-- `wal_high_water` — per-writer highest folded WAL sequence.
+- `wal_high_water` — per-writer highest folded **snapshot** sequence number.
+  A loader skips the WAL manifests at or below it.
+- `wal_file_high_water` — per-writer highest **WAL file** sequence number of a
+  folded snapshot. This is a different number: a writer has one snapshot for
+  many WAL files (prod, Dec 2026: snapshot 12,996 at WAL file 16,397,898).
+  Empty in checkpoints of versions before this field.
 - `compactions_high_water` — highest folded compaction ULID.
+- `tombstones` — `(path, wal file number)` of gen1 files that a folded
+  compaction removed and that a WAL manifest above `wal_high_water` can still
+  list. A loader seeds them so the file is not added again. A tombstone is
+  dropped when the WAL file mark reaches its number (`gc_tombstones`); it is
+  compared with `wal_file_high_water`, never with `wal_high_water`. Versions
+  that compared it with the snapshot number dropped no tombstone at all: the
+  checkpoint of prod held 1.9 million of them (131 MiB of 185 MiB) after six
+  months, and every node loaded them at start.
+- `compaction_tombstones` — the same for compacted files, keyed by the id of
+  the compaction that removed them.
 
 Writing order matters: high-water marks are captured **first**, then phantom
 refs are evicted (§10), then the live set is snapshotted — guaranteeing the
@@ -383,6 +398,11 @@ A fresh loader (`load_full_state`, `:368`) reads the newest checkpoint, folds
 its `merged_snapshot`, then folds **only** WAL/compaction manifests with
 id greater than the checkpoint's high-water marks. Startup cost becomes
 "one checkpoint + the tail since it", regardless of total history.
+
+Only the newest checkpoint is read. Each checkpoint write deletes the old
+ones and keeps the newest 3 (`prune_checkpoints`, at most 500 deletes in one
+write). Versions before this never deleted a checkpoint: prod had 1,920 of
+them, 190 GiB, three quarters of the bucket.
 
 ---
 

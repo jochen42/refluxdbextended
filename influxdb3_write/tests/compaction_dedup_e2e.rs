@@ -223,6 +223,7 @@ async fn writes_for_one_key_are_one_row() {
     a_compacted_file_of_an_old_version_is_written_again().await;
     manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publication().await;
     the_cold_gc_deletes_replaced_files_after_the_window().await;
+    the_inventory_checkpoint_has_only_tombstones_above_the_wal_file_mark().await;
 }
 
 /// A row in the buffer and a row in a parquet file for one primary key are one
@@ -1055,4 +1056,73 @@ async fn the_cold_gc_deletes_replaced_files_after_the_window() {
         ))
         .await
     );
+}
+
+/// The compactor writes the tombstones of replaced gen1 files into the
+/// inventory checkpoint, for nodes that start from it. A tombstone carries the
+/// WAL file number from the name of its file, and it is of no use when the
+/// checkpoint covers that WAL file. The compactor compared it with the
+/// snapshot number of the writer, which is much lower than the WAL file
+/// number, so every tombstone stayed: a checkpoint of prod had 1.9 million of
+/// them after six months.
+async fn the_inventory_checkpoint_has_only_tombstones_above_the_wal_file_mark() {
+    use influxdb3_write::inventory_poller::InventoryWatermarks;
+    use influxdb3_write::shared_inventory::SharedInventory;
+
+    let TestEnv {
+        object_store,
+        catalog,
+        persister,
+        executor,
+        write_buffer,
+        ..
+    } = setup().await;
+    let inventory = SharedInventory::new(Arc::clone(&object_store));
+
+    // Two tombstones of the writer w1, for the WAL files 1800 and 2500.
+    let below = "w1/dbs/1/0/2026-01-10/09-00/0000001800.parquet".to_string();
+    let above = "w1/dbs/1/0/2026-01-10/09-00/0000002500.parquet".to_string();
+    write_buffer
+        .persisted_files()
+        .seed_tombstones(vec![(below, 1800), (above.clone(), 2500)], vec![]);
+
+    // The compactor has applied the snapshots of w1 up to number 3; that
+    // snapshot covers the WAL files up to 2000.
+    let node = "w1".to_string();
+    let watermarks = InventoryWatermarks::shared(
+        HashMap::from([(node.clone(), 3)]),
+        HashMap::from([(node.clone(), 2000)]),
+        None,
+    );
+    let service = CompactionService::new(
+        merge_config(Duration::ZERO),
+        Arc::clone(&catalog),
+        Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+        Arc::clone(&persister),
+        Arc::clone(&executor),
+        Arc::clone(&object_store),
+        compaction_clock(),
+        ShutdownManager::new_testing().register("test"),
+        Arc::new(Registry::new()),
+    )
+    .with_shared_inventory(inventory.clone())
+    .with_inventory_watermarks(watermarks);
+
+    service.write_inventory_checkpoint().await.unwrap();
+
+    let checkpoint = inventory.load_latest_checkpoint().await.unwrap().unwrap();
+    assert_eq!(checkpoint.wal_high_water.get(&node), Some(&3));
+    assert_eq!(checkpoint.wal_file_high_water.get(&node), Some(&2000));
+    // The tombstone for WAL file 1800 is gone. The one for 2500 stays: a
+    // snapshot above the checkpoint can still list its file.
+    assert_eq!(checkpoint.tombstones, vec![(above, 2500)]);
+    // The files of the node are in the checkpoint.
+    let files: usize = checkpoint
+        .merged_snapshot
+        .databases
+        .iter()
+        .flat_map(|(_, db)| db.tables.iter())
+        .map(|(_, files)| files.len())
+        .sum();
+    assert!(files > 0);
 }

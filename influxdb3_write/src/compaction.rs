@@ -593,7 +593,7 @@ impl CompactionService {
     /// and write it to the shared inventory. Future loaders will start from
     /// the latest checkpoint instead of folding every WAL + compaction
     /// manifest from scratch.
-    async fn write_inventory_checkpoint(&self) -> Result<()> {
+    pub async fn write_inventory_checkpoint(&self) -> Result<()> {
         let Some(inv) = &self.shared_inventory else {
             return Ok(());
         };
@@ -611,12 +611,12 @@ impl CompactionService {
         // cursor AFTER snapshot_all would invert this — the poller could advance
         // in between, leaving high_water ahead of merged so a loader skips a
         // removal merged still reflects (a phantom) or an add it lacks.
-        let (wal_high_water, compactions_high_water) = self
+        let (wal_high_water, wal_file_high_water, compactions_high_water) = self
             .inventory_watermarks
             .as_ref()
             .map(|w| {
                 let g = w.read();
-                (g.wal.clone(), g.compaction.clone())
+                (g.wal.clone(), g.wal_files.clone(), g.compaction.clone())
             })
             .unwrap_or_default();
 
@@ -658,8 +658,9 @@ impl CompactionService {
         // removed (their removal manifests sit below `compactions_high_water`
         // and are never replayed, but a writer snapshot above `wal_high_water`
         // can still re-list them). GC against the high-water first so only
-        // still-re-addable tombstones are persisted.
-        persisted_files.gc_tombstones(&wal_high_water, compactions_high_water.as_deref());
+        // still-re-addable tombstones are persisted. gen1 tombstones carry a
+        // WAL file number and are compared with the WAL file mark.
+        persisted_files.gc_tombstones(&wal_file_high_water, compactions_high_water.as_deref());
         let (mut tombstones, compaction_tombstones) = persisted_files.tombstones_for_checkpoint();
 
         // Survivor tombstones — the direct fix for the phantom-ref recurrence: a
@@ -741,6 +742,7 @@ impl CompactionService {
 
         let cp = crate::shared_inventory::Checkpoint {
             wal_high_water,
+            wal_file_high_water,
             compactions_high_water,
             merged_snapshot: merged,
             tombstones,
