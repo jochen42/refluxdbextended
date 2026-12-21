@@ -188,7 +188,8 @@ impl Task {
             Task::DeleteDatabase { db_id, catalog } => {
                 info!(?db_id, "Processing delete database task.");
                 match catalog.hard_delete_database(&db_id).await {
-                    Err(CatalogError::NotFound(_)) | Ok(_) => {}
+                    Ok(_) => {}
+                    Err(err) if is_already_deleted(&err) => {}
                     Err(CatalogError::CannotDeleteInternalDatabase) => {
                         // This should not happen
                         error!("Rejected request to delete internal database")
@@ -205,7 +206,8 @@ impl Task {
             } => {
                 info!(?db_id, ?table_id, "Processing delete table task.");
                 match catalog.hard_delete_table(&db_id, &table_id).await {
-                    Err(CatalogError::NotFound(_)) | Ok(_) => {}
+                    Ok(_) => {}
+                    Err(err) if is_already_deleted(&err) => {}
                     Err(err) => {
                         error!(%db_id, %table_id, ?err, "Unexpected error deleting table from catalog.");
                     }
@@ -213,6 +215,18 @@ impl Task {
             }
         }
     }
+}
+
+/// True when the object is no longer in the catalog. Every node of a
+/// multi-node deployment runs this task against the same catalog, so all
+/// nodes but the first one get this error.
+fn is_already_deleted(err: &CatalogError) -> bool {
+    matches!(
+        err,
+        CatalogError::NotFound(_)
+            | CatalogError::DatabaseNotFound { .. }
+            | CatalogError::TableNotFound { .. }
+    )
 }
 
 struct DeleteManager {

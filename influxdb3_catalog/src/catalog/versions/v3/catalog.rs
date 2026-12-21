@@ -436,8 +436,9 @@ impl Catalog {
     pub const MAX_TOTAL_COLUMNS: u32 = 10_000_000;
     /// Default duration used to resolve hard-delete time when a constructor
     /// caller doesn't supply an explicit value.
-    // Fork default: 10 years, effectively infinite (upstream: 72 hours).
-    pub const DEFAULT_HARD_DELETE_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+    // Fork default: 30 days (upstream: 72 hours; fork versions up to
+    // extended-3.12.3-8: 10 years).
+    pub const DEFAULT_HARD_DELETE_DURATION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
     /// Construct a `Catalog` for Core. `node_id` is used as both the object-store
     /// prefix and the current node identifier.
@@ -488,6 +489,7 @@ impl Catalog {
         metric_registry: Arc<Registry>,
         shutdown_token: ShutdownToken,
         process_uuid_getter: Arc<dyn ProcessUuidGetter>,
+        args: CatalogArgs,
         limits: CatalogLimits,
     ) -> Result<Arc<Self>> {
         let node_id = node_id.into();
@@ -497,7 +499,7 @@ impl Catalog {
             store,
             time_provider,
             metric_registry,
-            CatalogArgs::default(),
+            args,
             limits,
         )
         .await?;
@@ -519,6 +521,7 @@ impl Catalog {
         metric_registry: Arc<Registry>,
         shutdown_token: ShutdownToken,
         process_uuid_getter: Arc<dyn ProcessUuidGetter>,
+        args: CatalogArgs,
         limits: CatalogLimits,
     ) -> Result<Arc<Self>> {
         let catalog = Self::load_or_create(
@@ -528,7 +531,7 @@ impl Catalog {
             time_provider,
             metric_registry,
             Arc::new(limits),
-            CatalogArgs::default(),
+            args,
         )
         .await?;
         Self::spawn_shutdown_wait_task(shutdown_token, Arc::clone(&catalog), process_uuid_getter);

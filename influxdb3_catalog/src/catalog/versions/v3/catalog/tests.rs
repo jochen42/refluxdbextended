@@ -549,6 +549,66 @@ async fn load_or_create_round_trip() {
     assert_eq!(cat2.inner.read().storage_mode, StorageMode::PachaTree);
 }
 
+/// Both constructors that the server uses pass the default hard-delete
+/// duration on, and a node that starts with another value does not change the
+/// time of what is already deleted.
+#[tokio::test]
+async fn server_constructors_apply_the_default_hard_delete_duration() {
+    use crate::catalog::DeletionScope;
+    use influxdb3_process::{ProcessUuidGetter, ProcessUuidWrapper};
+    use influxdb3_shutdown::ShutdownManager;
+
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = Time::from_timestamp_nanos(1000);
+    let shutdown = ShutdownManager::new_testing();
+    let uuid: Arc<dyn ProcessUuidGetter> = Arc::new(ProcessUuidWrapper::new());
+
+    for shared in [false, true] {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let open = async |duration| {
+            let store = Arc::clone(&store);
+            let time: Arc<dyn TimeProvider> = Arc::new(MockProvider::new(now));
+            let registry = Arc::new(Registry::new());
+            let token = shutdown.register("catalog");
+            let args = CatalogArgs::new(duration);
+            let limits = CatalogLimits::none();
+            let uuid = Arc::clone(&uuid);
+            if shared {
+                Catalog::new_shared_with_shutdown(
+                    "n", store, time, registry, token, uuid, args, limits,
+                )
+                .await
+                .unwrap()
+            } else {
+                Catalog::new_with_shutdown("n", store, time, registry, token, uuid, args, limits)
+                    .await
+                    .unwrap()
+            }
+        };
+        let hard_delete_time =
+            |catalog: &Catalog, id| catalog.db_schema_by_id(&id).unwrap().hard_delete_time;
+
+        let catalog = open(3 * day).await;
+        catalog.create_database("a").await.unwrap();
+        let a = catalog.db_name_to_id("a").unwrap();
+        catalog
+            .soft_delete_database("a", HardDeletionTime::Default, DeletionScope::default())
+            .await
+            .unwrap();
+        assert_eq!(hard_delete_time(&catalog, a), Some(now + 3 * day));
+
+        let catalog = open(5 * day).await;
+        catalog.create_database("b").await.unwrap();
+        let b = catalog.db_name_to_id("b").unwrap();
+        catalog
+            .soft_delete_database("b", HardDeletionTime::Default, DeletionScope::default())
+            .await
+            .unwrap();
+        assert_eq!(hard_delete_time(&catalog, a), Some(now + 3 * day));
+        assert_eq!(hard_delete_time(&catalog, b), Some(now + 5 * day));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DatabaseCatalogTransaction tests
 // ---------------------------------------------------------------------------

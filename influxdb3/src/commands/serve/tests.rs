@@ -1,23 +1,26 @@
-// --hard-delete-default-duration was removed as dead in 3.11 (#4064) but is
-// exposed by a third-party reseller's 3.10 configurations, so it must keep
-// parsing (as an inert, warned-about arg) instead of failing startup.
 #[test]
-fn test_hard_delete_default_duration_parses_as_inert() {
+fn hard_delete_default_duration_is_30_days_and_can_be_set() {
     use clap::Parser as _;
+    use influxdb3_catalog::catalog::Catalog;
+    use std::time::Duration;
 
-    let config = super::Config::try_parse_from([
-        "cmd",
-        "--node-id",
-        "test",
-        "--hard-delete-default-duration",
-        "30d",
-    ])
-    .expect("removed flag must still parse");
-    assert_eq!(config.hard_delete_default_duration.as_deref(), Some("30d"));
+    let parse = |value: Option<&str>| {
+        let mut args = vec!["cmd", "--node-id", "test"];
+        if let Some(value) = value {
+            args.extend(["--hard-delete-default-duration", value]);
+        }
+        super::Config::try_parse_from(args).map(|c| *c.hard_delete_default_duration)
+    };
+    let day = Duration::from_secs(24 * 60 * 60);
 
-    let config = super::Config::try_parse_from(["cmd", "--node-id", "test"])
-        .expect("serve config should parse");
-    assert!(config.hard_delete_default_duration.is_none());
+    assert_eq!(parse(None).unwrap(), 30 * day);
+    // The flag and the catalog must not have different defaults.
+    assert_eq!(parse(None).unwrap(), Catalog::DEFAULT_HARD_DELETE_DURATION);
+    assert_eq!(parse(Some("72h")).unwrap(), 3 * day);
+    // A longer time does not fit in the nanosecond timestamp of the catalog.
+    assert!(parse(Some("36500d")).is_ok());
+    assert!(parse(Some("36501d")).is_err());
+    assert!(parse(Some("never")).is_err());
 }
 
 #[test]

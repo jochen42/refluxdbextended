@@ -11,8 +11,8 @@ use influxdb3_cache::{
     parquet_cache::create_cached_obj_store_and_oracle,
 };
 use influxdb3_catalog::{
-    CatalogError, catalog::Catalog, catalog::CatalogLimits, catalog::PluginType,
-    catalog::SHARED_CATALOG_PREFIX,
+    CatalogError, catalog::Catalog, catalog::CatalogArgs, catalog::CatalogLimits,
+    catalog::PluginType, catalog::SHARED_CATALOG_PREFIX,
 };
 use influxdb3_clap_blocks::plugins::{PackageManager, PluginTriggerType, ProcessingEngineConfig};
 use influxdb3_clap_blocks::{
@@ -259,6 +259,18 @@ const CORE_NUM_TABLES_LIMIT: usize = usize::MAX;
 const CORE_NUM_COLUMNS_PER_TABLE_LIMIT: usize = usize::MAX;
 fn wal_replay_concurrency_limit_default() -> String {
     std::cmp::max(num_cpus::get(), MIN_REPLAY_PRELOAD_CONCURRENCY).to_string()
+}
+
+/// The longest value of `--hard-delete-default-duration`. The hard-delete time
+/// is a nanosecond timestamp, which ends in the year 2262.
+const MAX_HARD_DELETE_DEFAULT_DURATION: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+fn parse_hard_delete_default_duration(value: &str) -> Result<humantime::Duration, String> {
+    let duration: humantime::Duration = value.parse().map_err(|e| format!("{e}"))?;
+    if *duration > MAX_HARD_DELETE_DEFAULT_DURATION {
+        return Err("must be at most 100 years (36500d)".to_string());
+    }
+    Ok(duration)
 }
 
 fn parse_snapshot_concurrency_limit(s: &str) -> Result<NonZeroUsize, String> {
@@ -1161,15 +1173,19 @@ pub struct Config {
     )]
     pub parquet_snapshot_concurrency_limit: NonZeroUsize,
 
-    /// Deprecated: never had any effect; the server always uses the built-in
-    /// default hard-delete duration. Accepted so 3.10 configurations that set
-    /// it warn instead of failing to parse.
+    /// How long the files of a deleted database or table stay in the object
+    /// store when the delete request names no hard-delete time. The time is
+    /// fixed at the deletion: a new value has no effect on what is already
+    /// deleted. The node that receives the delete request applies its value,
+    /// so set the same value on all nodes. At most 100 years.
     #[clap(
         long = "hard-delete-default-duration",
         env = "INFLUXDB3_HARD_DELETE_DEFAULT_DURATION",
-        hide = true
+        default_value = "30d",
+        value_parser = parse_hard_delete_default_duration,
+        action
     )]
-    pub hard_delete_default_duration: Option<String>,
+    pub hard_delete_default_duration: humantime::Duration,
 
     /// Grace period for hard deleted databases and tables before they are removed permanently from
     /// the catalog.
@@ -1504,14 +1520,6 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
     // check if any env vars that are deprecated is still being passed around and warn
     warn_use_of_deprecated_env_vars(DEPRECATED_ENV_VARS);
 
-    if config.hard_delete_default_duration.is_some() {
-        warn!(
-            "--hard-delete-default-duration / INFLUXDB3_HARD_DELETE_DEFAULT_DURATION is \
-            deprecated and has no effect; the built-in default hard-delete duration is \
-            used. Remove it from your configuration."
-        );
-    }
-
     // Wire the NotFound-tolerant read path's swallow counter to the main
     // registry (the one CommonServerState / query executor expose at /metrics).
     // Built deep in the DataFusion planner with no registry in scope, so it
@@ -1734,8 +1742,12 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
     if let Some(spec) = config.migration_token_permissions.as_deref() {
         let n = influxdb3_catalog::set_migration_token_permissions(spec)
             .map_err(Error::MigrationTokenPermissions)?;
-        info!(tokens = n, "token permission overrides registered for the v2 → v3 migration");
+        info!(
+            tokens = n,
+            "token permission overrides registered for the v2 → v3 migration"
+        );
     }
+    let catalog_args = CatalogArgs::new(*config.hard_delete_default_duration);
     let catalog = if shared_catalog {
         info!("opening shared catalog at {SHARED_CATALOG_PREFIX}/");
         Catalog::new_shared_with_shutdown(
@@ -1745,6 +1757,7 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
             Arc::clone(&metrics),
             shutdown_manager.register("catalog"),
             Arc::clone(&process_uuid_getter),
+            catalog_args,
             catalog_limits,
         )
         .await
@@ -1757,6 +1770,7 @@ pub async fn command(mut config: Config, user_params: HashMap<String, String>) -
             Arc::clone(&metrics),
             shutdown_manager.register("catalog"),
             Arc::clone(&process_uuid_getter),
+            catalog_args,
             catalog_limits,
         )
         .await

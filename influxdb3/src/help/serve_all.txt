@@ -235,6 +235,9 @@ Examples:
   --gen1-lookback-duration <DURATION>          The amount of time that the server looks back on startup when
                                                populating the in-memory index of gen1 files.
                                                  [env: INFLUXDB3_GEN1_LOOKBACK_DURATION=]
+  --hard-delete-default-duration <DURATION>    How long the files of a deleted database or table stay in the object
+                                               store when the delete request names no time [default: 30d]
+                                                 [env: INFLUXDB3_HARD_DELETE_DEFAULT_DURATION=]
   --delete-grace-period <DURATION>             Grace period for hard deleted databases and tables before they are
                                                removed permanently from the catalog [default: 24h]
                                                  [env: INFLUXDB3_DELETE_GRACE_PERIOD=]

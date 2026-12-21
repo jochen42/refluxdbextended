@@ -309,3 +309,40 @@ async fn test_delete_database() {
     shutdown_manager.shutdown();
     shutdown_manager.join().await;
 }
+
+/// All nodes of a multi-node deployment remove the same object from the
+/// catalog. The nodes that come later must not report an error.
+#[tokio::test]
+async fn a_second_hard_delete_counts_as_already_deleted() {
+    let catalog = Catalog::new_in_memory("cats").await.unwrap();
+    catalog.create_database("db").await.unwrap();
+    let db_id = catalog.db_name_to_id("db").unwrap();
+    for table in ["t1", "t2"] {
+        catalog
+            .create_table("db", table, &["tag"], &[("field", FieldDataType::String)])
+            .await
+            .unwrap();
+    }
+    let schema = catalog.db_schema("db").unwrap();
+    let t1 = schema.table_name_to_id("t1").unwrap();
+    let t2 = schema.table_name_to_id("t2").unwrap();
+
+    catalog
+        .soft_delete_table("db", "t1", HardDeletionTime::Now, DeletionScope::default())
+        .await
+        .unwrap();
+    catalog.hard_delete_table(&db_id, &t1).await.unwrap();
+    let err = catalog.hard_delete_table(&db_id, &t1).await.unwrap_err();
+    assert!(super::is_already_deleted(&err), "{err:?}");
+
+    catalog
+        .soft_delete_database("db", HardDeletionTime::Now, DeletionScope::default())
+        .await
+        .unwrap();
+    catalog.hard_delete_database(&db_id).await.unwrap();
+    let err = catalog.hard_delete_database(&db_id).await.unwrap_err();
+    assert!(super::is_already_deleted(&err), "{err:?}");
+    // The table of a database that is gone.
+    let err = catalog.hard_delete_table(&db_id, &t2).await.unwrap_err();
+    assert!(super::is_already_deleted(&err), "{err:?}");
+}
