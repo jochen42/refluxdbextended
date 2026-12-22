@@ -575,26 +575,25 @@ time of 10 compaction cycles (5 min at `--compaction-interval=30s`), on every
 node that compacts: with or without a shared inventory (a node in mode `all` has
 none) and with or without jobs in that time. One sweep deletes at most
 `--cold-gc-max-deletes-per-run` objects. It does **not** delete not-yet-cold
-files (that would reintroduce the phantom/silent-gap risk).
+files (that would reintroduce the phantom/silent-gap risk). It is a task of its
+own next to the compaction cycles and sends up to 16 requests at a time.
 
-- **gen1 objects**: it lists them and deletes any that are (1) a gen1 path,
-  (2) physically older than the window by object `last_modified` (beyond every
-  querier's re-list window), and (3) absent from the live set of the node —
-  three independent guards (`cold_gc_should_delete`), recomputed from
-  object-store truth each sweep.
-- **Compacted objects** (gen2 and above, `cold_gc_compacted`): "absent from the
-  live set" is not enough for a file that holds weeks of data; a node that did
-  not load one manifest would delete live data. A compacted file is deleted only
-  when a compaction manifest of the node names it in `removed_files` and that
-  manifest was published longer ago than the window. So the window counts from
-  the time the file was replaced, not from the time it was written. The sweep
-  reads the manifests in the order of their ids and keeps the last finished
-  manifest in `{node}/cold-gc/compacted-cursor`, so each manifest is read once,
-  also over a restart. The first sweep after an upgrade reads all old manifests,
-  2000 a sweep, and deletes what earlier versions left: before this, replaced
-  compacted files were never deleted while cold-GC was on, and in mode `all`
-  nothing was deleted. An output of a job that failed before it published has no
-  manifest and stays.
+An object, gen1 or compacted, is deleted only when a compaction manifest of the
+node names it in `removed_files` and that manifest was published longer ago than
+the window. "Absent from the live set of the node" is never a reason: a node
+that did not load one snapshot or manifest would delete live data
+(extended-3.12.3-7 to -9 did this for gen1 files, a risk in mode `all`). The
+window counts from the time the file was replaced, not from the time it was
+written. The sweep reads the manifests in the order of their ids and keeps the
+last finished manifest in `{node}/cold-gc/replaced-cursor`, so each manifest is
+read once, also over a restart. The first sweeps after an upgrade read all old
+manifests, 2000 a sweep, and delete what earlier versions left. An output of a
+job that failed before it published has no manifest and stays.
+
+**Start in mode `all`**: such a node has no shared inventory, so it loads all its
+snapshots and checkpoints; `--gen1-lookback-duration` has no effect there. With a
+part of them, gen1 files that were never compacted were missing from queries
+without an error.
 
 ---
 

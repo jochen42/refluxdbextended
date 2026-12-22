@@ -273,24 +273,6 @@ impl CompactionMetrics {
     }
 }
 
-/// Whether the cold-GC sweep may delete `path`. True only when ALL hold, each an
-/// independent guard against deleting a still-referenced file:
-/// - gen1 path — compacted (gen2+) objects contain a `/gen` segment; cold-GC
-///   only reclaims the writer-relist leak class.
-/// - physically cold — `last_modified_ms <= cutoff_ms` (older than the trailing
-///   window), so the object is beyond every querier's WAL re-list window and no
-///   live consumer can still reference it regardless of fold/convergence lag.
-/// - superseded — absent from `live` (the compactor's authoritative live set; a
-///   genuinely live gen1 would be present).
-fn cold_gc_should_delete(
-    path: &str,
-    last_modified_ms: i64,
-    cutoff_ms: i64,
-    live: &std::collections::HashSet<&str>,
-) -> bool {
-    !path.contains("/gen") && last_modified_ms <= cutoff_ms && !live.contains(path)
-}
-
 /// The most compaction manifests that one cold GC sweep reads.
 const COLD_GC_MAX_MANIFESTS_PER_SWEEP: usize = 2000;
 
@@ -305,16 +287,13 @@ enum ColdGcDelete {
     Failed,
 }
 
-/// True for the path of a compacted parquet file (gen2 and above).
-fn is_compacted_parquet(path: &str) -> bool {
-    path.contains("/gen") && path.ends_with(".parquet")
-}
-
 /// The object that holds how far the cold GC has read the compaction manifests
-/// of a node: the path of the last manifest whose replaced compacted files are
-/// all deleted.
-fn compacted_gc_cursor_path(host_prefix: &str) -> ObjPath {
-    ObjPath::from(format!("{host_prefix}/cold-gc/compacted-cursor"))
+/// of a node: the path of the last manifest whose replaced files are all
+/// deleted. Versions before extended-3.12.3-10 used `compacted-cursor` and did
+/// not delete all files of the manifests before it, so this is another name and
+/// the first sweep starts at the oldest manifest again.
+fn cold_gc_cursor_path(host_prefix: &str) -> ObjPath {
+    ObjPath::from(format!("{host_prefix}/cold-gc/replaced-cursor"))
 }
 
 /// Whether `publish_compaction` should defer superseded-input deletion entirely
@@ -770,94 +749,6 @@ impl CompactionService {
         Ok(())
     }
 
-    /// Cold GC: delete the objects that compaction replaced, when
-    /// `cold_gc_enabled` is set and the trailing window is not zero.
-    /// `publish_compaction` leaves the deletion of a job's inputs to this
-    /// sweep, so this is the routine way objects are deleted, not only a
-    /// clean-up after a restart. It runs by the clock (`run_cold_gc`), with
-    /// or without a shared inventory and with or without jobs. At most
-    /// `cold_gc_max_deletes_per_run` objects are deleted in one sweep. Returns
-    /// the number of deleted objects.
-    ///
-    /// gen1 objects: an object is deleted when it is not in the live file set
-    /// of this node and is older than the window (`cold_gc_should_delete`).
-    ///
-    /// Compacted objects: see `cold_gc_compacted`.
-    pub async fn cold_gc_sweep(&self) -> usize {
-        if !self.config.cold_gc_enabled || self.config.keep_generations_trailing_window.is_zero() {
-            return 0;
-        }
-        let any_arc = self.write_buffer.persisted_files();
-        let Ok(persisted_files) = Arc::downcast::<PersistedFiles>(any_arc) else {
-            return 0;
-        };
-        let files: Vec<ParquetFile> = persisted_files
-            .snapshot_all()
-            .into_iter()
-            .flat_map(|(_, _, files)| files)
-            .collect();
-        let live: std::collections::HashSet<&str> = files.iter().map(|f| f.path.as_ref()).collect();
-        let prefixes: std::collections::HashSet<String> = live
-            .iter()
-            .filter_map(|p| {
-                p.split('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .collect();
-        let cutoff_ms = self.time_provider.now().timestamp_millis()
-            - self.config.keep_generations_trailing_window.as_millis() as i64;
-        let max_deletes = self.config.cold_gc_max_deletes_per_run;
-        let mut replaced = Vec::new();
-        'list: for prefix in prefixes {
-            let dir = ObjPath::from(format!("{prefix}/dbs"));
-            let mut listing = self.object_store.list(Some(&dir));
-            while let Some(item) = listing.next().await {
-                if replaced.len() >= max_deletes {
-                    break 'list;
-                }
-                let meta = match item {
-                    Ok(m) => m,
-                    Err(e) => {
-                        warn!(%prefix, %e, "cold-gc: listing failed; skipping prefix");
-                        break;
-                    }
-                };
-                if cold_gc_should_delete(
-                    meta.location.as_ref(),
-                    meta.last_modified.timestamp_millis(),
-                    cutoff_ms,
-                    &live,
-                ) {
-                    replaced.push(((), meta.location));
-                }
-            }
-        }
-        let mut swept = 0usize;
-        let mut deletes = self.cold_gc_delete(replaced);
-        while let Some(((), result)) = deletes.next().await {
-            if matches!(result, ColdGcDelete::Deleted | ColdGcDelete::Missing) {
-                swept += 1;
-            }
-        }
-        drop(deletes);
-        if swept > 0 {
-            // Routine when cold-GC is the timed deleter (see comment above):
-            // this is expected steady-state deletion, not a leak. INFO so it
-            // doesn't read as an error.
-            info!(
-                swept,
-                "cold-gc: swept superseded gen1 objects past trailing window"
-            );
-        }
-
-        let compacted = self
-            .cold_gc_compacted(&live, cutoff_ms, max_deletes.saturating_sub(swept))
-            .await;
-        swept + compacted
-    }
-
     /// Delete objects for the cold GC, `COLD_GC_CONCURRENT_REQUESTS` at a time.
     /// Gives the key of each object with the result, in any order. Starts no
     /// more deletes when this process loses the lease.
@@ -889,16 +780,22 @@ impl CompactionService {
             .boxed()
     }
 
-    /// Cold GC for compacted files (gen2 and above) that a later job replaced.
+    /// Cold GC: delete the files that compaction replaced, when
+    /// `cold_gc_enabled` is set and the trailing window is not zero.
+    /// `publish_compaction` leaves the deletion of a job's inputs to this
+    /// sweep. It runs by the clock (`run_cold_gc`), with or without a shared
+    /// inventory. About `cold_gc_max_deletes_per_run` objects are deleted in
+    /// one sweep. Returns the number of deleted objects.
     ///
-    /// A compacted file holds a long time of data, so "not in the live file
-    /// set of this node" is not enough to delete it: a node that did not load
-    /// one manifest would delete live data. A compacted file is deleted only
-    /// when a compaction manifest of this node names it in `removed_files`,
-    /// and that manifest was published longer ago than the window. The window
-    /// thus counts from the time the file was replaced, not from the time it
-    /// was written: a file of a week can be days old when it is replaced, and
-    /// a querier that has not applied the manifest yet still reads it.
+    /// A file is deleted only when a compaction manifest of this node names it
+    /// in `removed_files`, and that manifest was published longer ago than the
+    /// window. This is the rule for gen1 files and for compacted files. "Not in
+    /// the live file set of this node" is never a reason to delete a file: a
+    /// node that did not load one snapshot or manifest would delete live data.
+    ///
+    /// The window counts from the time the file was replaced, not from the time
+    /// it was written: a file can be days old when it is replaced, and a
+    /// querier that has not applied the manifest yet still reads it.
     ///
     /// The manifests are read in the order of their ids. A cursor object holds
     /// the last manifest whose files are all deleted, so each manifest is read
@@ -906,30 +803,43 @@ impl CompactionService {
     /// manifests reads them all, `COLD_GC_MAX_MANIFESTS_PER_SWEEP` at a time.
     ///
     /// The files of one manifest are deleted in one sweep. So a manifest that
-    /// names more than `max_deletes` files goes over that limit.
-    async fn cold_gc_compacted(
-        &self,
-        live: &std::collections::HashSet<&str>,
-        cutoff_ms: i64,
-        max_deletes: usize,
-    ) -> usize {
+    /// names more than the limit goes over it.
+    pub async fn cold_gc_sweep(&self) -> usize {
+        if !self.config.cold_gc_enabled || self.config.keep_generations_trailing_window.is_zero() {
+            return 0;
+        }
+        let any_arc = self.write_buffer.persisted_files();
+        let Ok(persisted_files) = Arc::downcast::<PersistedFiles>(any_arc) else {
+            return 0;
+        };
+        // A second check: a file in the live set stays, also when a manifest
+        // names it.
+        let live: std::collections::HashSet<Arc<str>> = persisted_files
+            .snapshot_all()
+            .into_iter()
+            .flat_map(|(_, _, files)| files)
+            .map(|file| file.path)
+            .collect();
+        let cutoff_ms = self.time_provider.now().timestamp_millis()
+            - self.config.keep_generations_trailing_window.as_millis() as i64;
+        let max_deletes = self.config.cold_gc_max_deletes_per_run;
         if max_deletes == 0 {
             return 0;
         }
         let host = self.persister.node_identifier_prefix();
-        let cursor_path = compacted_gc_cursor_path(host);
+        let cursor_path = cold_gc_cursor_path(host);
         let cursor = match self.object_store.get(&cursor_path).await {
             Ok(result) => match result.bytes().await {
                 Ok(bytes) => Some(String::from_utf8_lossy(&bytes).trim().to_string())
                     .filter(|c| !c.is_empty()),
                 Err(e) => {
-                    warn!(%e, "cold-gc: cannot read the cursor for compacted files");
+                    warn!(%e, "cold-gc: cannot read the cursor");
                     return 0;
                 }
             },
             Err(object_store::Error::NotFound { .. }) => None,
             Err(e) => {
-                warn!(%e, "cold-gc: cannot read the cursor for compacted files");
+                warn!(%e, "cold-gc: cannot read the cursor");
                 return 0;
             }
         };
@@ -1001,7 +911,7 @@ impl CompactionService {
                 .flat_map(|(_, db)| db.tables.iter())
                 .flat_map(|(_, files)| files.iter())
                 .map(|file| file.path.as_ref())
-                .filter(|path| is_compacted_parquet(path) && !live.contains(path))
+                .filter(|path| path.ends_with(".parquet") && !live.contains(*path))
                 .map(crate::paths::stored_object_path)
                 .collect();
             if !replaced.is_empty() && replaced.len() + files.len() > max_deletes {
@@ -1041,12 +951,12 @@ impl CompactionService {
         {
             // The next sweep reads the same manifests again and finds their
             // files deleted.
-            warn!(%e, "cold-gc: cannot write the cursor for compacted files");
+            warn!(%e, "cold-gc: cannot write the cursor");
         }
         if deleted > 0 {
             info!(
                 deleted,
-                "cold-gc: deleted compacted files that a job replaced before the trailing window"
+                "cold-gc: deleted files that a job replaced before the trailing window"
             );
         }
         deleted
@@ -2470,41 +2380,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn cold_gc_predicate_only_deletes_cold_superseded_gen1() {
-        let cutoff = 1_000i64; // now - window
-        let gen1 = "main-writer-0/dbs/27/1/2026-03-23/12-00/0000035008.parquet";
-        let gen2 = "main-compactor-0/dbs/27/1/gen2/2026-03-23/00-00/019ec.parquet";
-        let mut live = std::collections::HashSet::new();
-        live.insert(gen1); // a live gen1 path
-
-        // superseded (not live) + cold (older than cutoff) + gen1 -> delete
-        assert!(cold_gc_should_delete(
-            "main-writer-0/dbs/27/1/2026-03-23/09-00/0000099999.parquet",
-            500,
-            cutoff,
-            &live
-        ));
-        // live (in set) -> never
-        assert!(!cold_gc_should_delete(gen1, 500, cutoff, &live));
-        // not cold (last_modified after cutoff) -> never (even if superseded)
-        assert!(!cold_gc_should_delete(
-            "main-writer-0/dbs/27/1/2026-03-23/09-00/0000099999.parquet",
-            1500,
-            cutoff,
-            &live
-        ));
-        // compacted (gen2+) path -> never (not the leak class)
-        assert!(!cold_gc_should_delete(gen2, 500, cutoff, &live));
-        // boundary: last_modified == cutoff is cold (<=)
-        assert!(cold_gc_should_delete(
-            "main-writer-0/dbs/27/1/x/y/0000000001.parquet",
-            cutoff,
-            cutoff,
-            &live
-        ));
-    }
-
-    #[test]
     fn defer_deletion_to_cold_gc_only_when_cold_gc_is_timed_deleter() {
         // cold-GC enabled + non-zero window: cold-GC owns timed deletion, so
         // publish_compaction must skip the in-process delete task.
@@ -3052,14 +2927,18 @@ mod tests {
         }
     }
 
-    /// The path of the replaced file `file` of manifest `manifest`. The table
-    /// has quotes in its name.
+    /// The path of the replaced file `file` of manifest `manifest`: file 0 is a
+    /// gen1 file, file 1 a gen2 file of a table with quotes in its name.
     fn replaced_path(manifest: usize, file: usize) -> String {
-        format!("test-host/dbs/d-1/%22t%22-1/gen2/2026-01-01/00-00/m{manifest:03}-f{file}.parquet")
+        if file == 0 {
+            format!("test-host/dbs/1/1/2026-01-01/00-00/{manifest:010}.parquet")
+        } else {
+            format!("test-host/dbs/d-1/%22t%22-1/gen2/2026-01-01/00-00/m{manifest:03}-f1.parquet")
+        }
     }
 
     /// A service with the cold GC on, `manifests` manifests that each name two
-    /// replaced gen2 files, and a clock at which the window is over.
+    /// replaced files, and a clock at which the window is over.
     async fn cold_gc_service(store: Arc<DeleteTestStore>, manifests: usize) -> CompactionService {
         let clock = iox_time::Time::from_datetime(Utc::now() + chrono::Duration::hours(2));
         let mut service = build_test_service(
@@ -3120,7 +2999,7 @@ mod tests {
             .await;
         left.sort();
         let cursor = store
-            .get(&compacted_gc_cursor_path("test-host"))
+            .get(&cold_gc_cursor_path("test-host"))
             .await
             .unwrap()
             .bytes()
@@ -3178,6 +3057,22 @@ mod tests {
         // gives no error for the five files that are deleted already.
         assert_eq!(service.cold_gc_sweep().await, 5);
         assert_eq!(left_and_cursor(&store).await, (left, cursor));
+    }
+
+    /// A gen1 file that this node does not know stays, however old it is. A node
+    /// that did not load a snapshot must not delete the files of that snapshot.
+    #[tokio::test]
+    async fn the_cold_gc_keeps_a_file_that_no_manifest_names() {
+        let store = Arc::new(DeleteTestStore::default());
+        let service = cold_gc_service(Arc::clone(&store), 2).await;
+        let unknown = "test-host/dbs/1/1/2025-01-01/00-00/0000000077.parquet";
+        store
+            .put(&ObjPath::from(unknown), Bytes::from("x").into())
+            .await
+            .unwrap();
+        assert_eq!(service.cold_gc_sweep().await, 4);
+        assert_eq!(service.cold_gc_sweep().await, 0);
+        assert_eq!(left_and_cursor(&store).await.0, vec![unknown.to_string()]);
     }
 
     /// Compaction cycles go on while a cold GC sweep runs, and a sweep does not

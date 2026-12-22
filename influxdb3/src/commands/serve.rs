@@ -717,12 +717,9 @@ pub struct Config {
     /// the objects that compaction replaced. With this option and a window > 0
     /// the compaction jobs do not delete their inputs themselves; the sweep does.
     /// It runs on every node that compacts, also in mode `all`. Default off.
-    /// A gen1 object is deleted only if it is absent from the compactor's
-    /// live file set AND physically older than
-    /// `--keep-generations-trailing-window` (so beyond every querier's WAL
-    /// re-list window) — never a live or hot file. A compacted object (gen2 and
-    /// above) is deleted only if a compaction manifest of this node names it as
-    /// replaced AND that manifest is older than the window. Requires the window > 0.
+    /// An object is deleted only if a compaction manifest of this node names it
+    /// as replaced AND that manifest is older than
+    /// `--keep-generations-trailing-window`. Requires the window > 0.
     #[clap(
         long = "cold-gc-enabled",
         env = "INFLUXDB3_COLD_GC_ENABLED",
@@ -742,6 +739,9 @@ pub struct Config {
 
     /// The amount of time that the server looks back on startup when populating the in-memory
     /// index of gen1 files.
+    ///
+    /// It has no effect in mode `all`: such a node loads all its snapshots, because queries would
+    /// miss the rows of older files that were never compacted.
     ///
     /// This has two dimensions of impact on performance. The first is in terms of S3 API usage on
     /// startup; the second is in terms of initial memory usage on startup. To get a rough sense of

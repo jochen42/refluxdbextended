@@ -1051,7 +1051,7 @@ async fn the_cold_gc_deletes_replaced_files_after_the_window() {
     assert_eq!(compaction_service.cold_gc_sweep().await, 0);
     assert!(
         exists(format!(
-            "{}/cold-gc/compacted-cursor",
+            "{}/cold-gc/replaced-cursor",
             persister.node_identifier_prefix()
         ))
         .await

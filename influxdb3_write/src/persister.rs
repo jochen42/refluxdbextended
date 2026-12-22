@@ -262,106 +262,70 @@ impl Persister {
     /// This is intended to be used on server start.
     pub async fn load_snapshots(
         &self,
-        mut most_recent_n: usize,
+        most_recent_n: usize,
     ) -> Result<Vec<PersistedSnapshotVersion>> {
         trace!(
             most_recent_n,
             node_identifier_prefix = %self.node_identifier_prefix,
             "load_snapshots: starting"
         );
-        let mut fetches = Vec::new();
-        let mut offset: Option<ObjPath> = None;
         let parse_permits = Arc::new(Semaphore::new(self.snapshot_parse_concurrency));
 
-        while most_recent_n > 0 {
-            let count = if most_recent_n > 1000 {
-                most_recent_n -= 1000;
-                1000
-            } else {
-                let count = most_recent_n;
-                most_recent_n = 0;
-                count
-            };
+        // The names sort from the newest to the oldest snapshot, but the store
+        // does not guarantee the order of a listing. So one listing gives all
+        // of them, and the newest ones are taken after the sort.
+        let mut list: Vec<ObjectMeta> = self
+            .object_store
+            .list(Some(&SnapshotInfoFilePath::dir(
+                &self.node_identifier_prefix,
+            )))
+            .try_collect()
+            .await?;
+        list.sort_unstable_by(|a, b| a.location.cmp(&b.location));
+        list.truncate(most_recent_n);
 
-            let mut snapshot_list = if let Some(offset) = offset {
-                self.object_store.list_with_offset(
-                    Some(&SnapshotInfoFilePath::dir(&self.node_identifier_prefix)),
-                    &offset,
-                )
-            } else {
-                self.object_store.list(Some(&SnapshotInfoFilePath::dir(
-                    &self.node_identifier_prefix,
-                )))
-            };
-
-            // Why not collect into a Result<Vec<ObjectMeta>, object_store::Error>>
-            // like we could with Iterators? Well because it's a stream it ends up
-            // using different traits and can't really do that. So we need to loop
-            // through to return any errors that might have occurred, then do an
-            // unstable sort (which is faster and we know won't have any
-            // duplicates) since these can arrive out of order, and then issue gets
-            // on the n most recent snapshots that we want and is returned in order
-            // of the moste recent to least.
-            let mut list = Vec::new();
-            while let Some(item) = snapshot_list.next().await {
-                list.push(item?);
-            }
-
-            list.sort_unstable_by(|a, b| a.location.cmp(&b.location));
-
-            let len = list.len();
-            let end = if len <= count { len } else { count };
-
-            async fn get_snapshot(
-                location: ObjPath,
-                last_modified: DateTime<Utc>,
-                object_size: u64,
-                object_store: Arc<dyn ObjectStore>,
-                parse_permits: Arc<Semaphore>,
-            ) -> Result<(usize, PersistedSnapshotVersion)> {
-                // Manifests can be multi-GiB; get_adaptive chunks large
-                // reads. Size is known from list(), so pass it to skip a
-                // HEAD.
-                let bytes = object_store
-                    .get_adaptive(&location, Some(object_size))
-                    .await?;
-                let size = bytes.len();
-                // serde_json can hold the polling task for seconds on a large
-                // manifest, so parse on the blocking pool.
-                let _permit = parse_permits.acquire().await.expect("semaphore not closed");
-                let mut snapshot: PersistedSnapshotVersion =
-                    tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
-                        .await
-                        .map_err(PersisterError::SnapshotParseTaskFailed)??;
-                match &mut snapshot {
-                    PersistedSnapshotVersion::V1(ps) => {
-                        ps.persisted_at = Some(last_modified.timestamp_millis());
-                    }
+        async fn get_snapshot(
+            location: ObjPath,
+            last_modified: DateTime<Utc>,
+            object_size: u64,
+            object_store: Arc<dyn ObjectStore>,
+            parse_permits: Arc<Semaphore>,
+        ) -> Result<(usize, PersistedSnapshotVersion)> {
+            // Manifests can be multi-GiB; get_adaptive chunks large
+            // reads. Size is known from list(), so pass it to skip a
+            // HEAD.
+            let bytes = object_store
+                .get_adaptive(&location, Some(object_size))
+                .await?;
+            let size = bytes.len();
+            // serde_json can hold the polling task for seconds on a large
+            // manifest, so parse on the blocking pool.
+            let _permit = parse_permits.acquire().await.expect("semaphore not closed");
+            let mut snapshot: PersistedSnapshotVersion =
+                tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
+                    .await
+                    .map_err(PersisterError::SnapshotParseTaskFailed)??;
+            match &mut snapshot {
+                PersistedSnapshotVersion::V1(ps) => {
+                    ps.persisted_at = Some(last_modified.timestamp_millis());
                 }
-
-                Ok((size, snapshot))
             }
 
-            trace!(count = end, "load_snapshots: queueing snapshot fetches");
-            for item in &list[0..end] {
-                fetches.push(get_snapshot(
-                    item.location.clone(),
+            Ok((size, snapshot))
+        }
+
+        let fetches: Vec<_> = list
+            .into_iter()
+            .map(|item| {
+                get_snapshot(
+                    item.location,
                     item.last_modified,
                     item.size,
                     Arc::clone(&self.object_store),
                     Arc::clone(&parse_permits),
-                ));
-            }
-
-            if end == 0 {
-                break;
-            }
-
-            // Get the last path in the array to use as an offset. This assumes
-            // we sorted the list as we can't guarantee otherwise the order of
-            // the list call to the object store.
-            offset = Some(list[end - 1].location.clone());
-        }
+                )
+            })
+            .collect();
 
         // Fetch with bounded concurrency: each in-flight manifest holds a
         // reassembly buffer, so an unbounded fan-out over many (potentially

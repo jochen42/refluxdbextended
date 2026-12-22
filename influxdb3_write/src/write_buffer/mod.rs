@@ -237,18 +237,35 @@ impl WriteBufferImpl {
             shared_inventory,
         }: WriteBufferImplArgs,
     ) -> Result<Arc<Self>> {
+        // A node without the shared inventory finds its gen1 files only in its
+        // own snapshots and checkpoints, so it loads all of both. Checkpoints
+        // can have gaps, and a part of the snapshots is not enough: files that
+        // were never compacted would be left out, and queries would miss their
+        // rows without an error. Other nodes get all files from the shared
+        // inventory below.
+        let load_all = shared_inventory.is_none();
+        let n_snapshots_to_load = if load_all {
+            usize::MAX
+        } else {
+            n_snapshots_to_load_on_start.get() as usize
+        };
+
         // Calculate sequence cutoff based on n_snapshots_to_load_on_start
-        let sequence_cutoff = match persister.get_latest_snapshot_sequence().await {
-            Ok(Some(latest)) => {
-                let cutoff = latest
-                    .as_u64()
-                    .saturating_sub(n_snapshots_to_load_on_start.get());
-                Some(SnapshotSequenceNumber::new(cutoff))
-            }
-            Ok(None) => None,
-            Err(e) => {
-                warn!(%e, "Failed to get latest snapshot sequence, loading all checkpoints");
-                None
+        let sequence_cutoff = if load_all {
+            None
+        } else {
+            match persister.get_latest_snapshot_sequence().await {
+                Ok(Some(latest)) => {
+                    let cutoff = latest
+                        .as_u64()
+                        .saturating_sub(n_snapshots_to_load_on_start.get());
+                    Some(SnapshotSequenceNumber::new(cutoff))
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    warn!(%e, "Failed to get latest snapshot sequence, loading all checkpoints");
+                    None
+                }
             }
         };
 
@@ -297,25 +314,25 @@ impl WriteBufferImpl {
                     }
                 }
 
-                // Find the max snapshot sequence number across all checkpoints
+                // Load the snapshots newer than the checkpoints, or all of them
                 let max_checkpoint_snapshot_seq = checkpoints
                     .iter()
                     .map(|c| c.last_snapshot_sequence_number)
                     .max();
-
-                // Load snapshots newer than the checkpoint
-                let additional_snapshots = if let Some(max_seq) = max_checkpoint_snapshot_seq {
-                    persister
-                        .load_snapshots_after(max_seq, n_snapshots_to_load_on_start.get() as usize)
-                        .await?
-                        .into_iter()
-                        .map(|psv| match psv {
-                            PersistedSnapshotVersion::V1(ps) => ps,
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
+                let additional_snapshots = match max_checkpoint_snapshot_seq {
+                    Some(max_seq) if !load_all => {
+                        persister
+                            .load_snapshots_after(max_seq, n_snapshots_to_load)
+                            .await?
+                    }
+                    _ => persister.load_snapshots(n_snapshots_to_load).await?,
                 };
+                let additional_snapshots = additional_snapshots
+                    .into_iter()
+                    .map(|psv| match psv {
+                        PersistedSnapshotVersion::V1(ps) => ps,
+                    })
+                    .collect::<Vec<_>>();
 
                 info!(
                     checkpoints_loaded = checkpoints.len(),
@@ -361,7 +378,7 @@ impl WriteBufferImpl {
                 debug!("No checkpoints found, loading snapshots directly");
 
                 let persisted_snapshots = persister
-                    .load_snapshots(n_snapshots_to_load_on_start.get() as usize)
+                    .load_snapshots(n_snapshots_to_load)
                     .await?
                     .into_iter()
                     .map(|psv| match psv {

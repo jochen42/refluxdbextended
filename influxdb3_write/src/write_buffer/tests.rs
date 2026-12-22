@@ -3651,3 +3651,80 @@ async fn file_id_counter_passes_loaded_files_without_next_file_id() {
         "the next file id must follow every loaded file"
     );
 }
+
+/// A node without the shared inventory loads the files of all its snapshots.
+/// Checkpoints can have gaps: here the only one has the file of snapshot 4 and
+/// nothing of the snapshots before it. The loaded files are the base of queries
+/// and of compaction, so a file that is left out is a silent loss of rows.
+#[test_log::test(tokio::test)]
+async fn a_start_loads_the_snapshots_that_no_checkpoint_covers() {
+    let start = Time::from_timestamp_nanos(TEST_JAN_15_2025_NANOS);
+    let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let first_id = ParquetFileId::next_id().as_u64() + 1;
+    let file = |seq: u64| ParquetFile {
+        id: ParquetFileId::from(first_id + seq),
+        path: format!("test_host/dbs/0/0/2025-01-15/00-00/{seq:010}.parquet").into(),
+        size_bytes: 1,
+        row_count: 1,
+        chunk_time: 0,
+        min_time: 0,
+        max_time: 0,
+    };
+    let persister = Persister::new(
+        Arc::clone(&obj_store),
+        "test_host",
+        Arc::new(MockProvider::new(start)) as _,
+        None,
+    );
+    for seq in 1..=5 {
+        let mut snapshot = PersistedSnapshot::new(
+            "test_host".to_string(),
+            SnapshotSequenceNumber::new(seq),
+            WalFileSequenceNumber::new(seq),
+            CatalogSequenceNumber::new(0),
+        );
+        snapshot.add_parquet_file(DbId::from(0), TableId::from(0), file(seq));
+        if seq == 5 {
+            snapshot
+                .removed_files
+                .entry(DbId::from(0))
+                .or_default()
+                .tables
+                .entry(TableId::from(0))
+                .or_default()
+                .push(file(2));
+        }
+        persister
+            .persist_snapshot(&PersistedSnapshotVersion::V1(snapshot))
+            .await
+            .unwrap();
+    }
+    let mut checkpoint = crate::PersistedSnapshotCheckpoint::new(
+        "test_host",
+        year_month_from_timestamp_ms(start.timestamp_millis()),
+    );
+    checkpoint.last_snapshot_sequence_number = SnapshotSequenceNumber::new(4);
+    checkpoint.add_file(DbId::from(0), TableId::from(0), file(4));
+    persister
+        .persist_checkpoint(&PersistedSnapshotCheckpointVersion::V1(checkpoint))
+        .await
+        .unwrap();
+
+    let (write_buffer, _, _, _) = setup_with_checkpointing(
+        start,
+        Arc::clone(&obj_store),
+        WalConfig::test_config(),
+        Duration::from_secs(60),
+    )
+    .await;
+    let mut paths: Vec<_> = write_buffer
+        .persisted_files()
+        .get_files(DbId::from(0), TableId::from(0))
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    paths.sort();
+    // File 2 was removed by snapshot 5.
+    let expected: Vec<_> = [1, 3, 4, 5].map(|seq| file(seq).path).to_vec();
+    assert_eq!(paths, expected);
+}
