@@ -779,7 +779,7 @@ pub fn cache_parquet_files<T: AsRef<ParquetFile>>(
                 // cache might be handy for this case.
                 let f: &ParquetFile = file.borrow().as_ref();
                 let (cache_req, receiver) = CacheRequest::create_eventual_mode_cache_request(
-                    ObjPath::from(f.path.as_ref()),
+                    crate::paths::stored_object_path(&f.path),
                     Some(f.timestamp_min_max()),
                 );
                 parquet_cache.register(cache_req);

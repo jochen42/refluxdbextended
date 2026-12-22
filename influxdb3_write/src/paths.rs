@@ -37,6 +37,17 @@ pub const COMPACTION_INFO_FILE_EXTENSION: &str = "compaction.json";
 /// File extension for checkpoint files
 pub const CHECKPOINT_FILE_EXTENSION: &str = "checkpoint.json";
 
+/// The object store path for a path that was stored as a string, like
+/// [`ParquetFile::path`](crate::ParquetFile::path).
+///
+/// The names of the database and the table are part of the path of a compacted
+/// file, and the stored string has their special characters percent-encoded: a
+/// table `"t"` gives `%22t%22`. `ObjPath::from` encodes the `%` again and names
+/// an object that does not exist.
+pub fn stored_object_path(path: &str) -> ObjPath {
+    ObjPath::parse(path).unwrap_or_else(|_| ObjPath::from(path))
+}
+
 fn object_store_file_stem(n: u64) -> u64 {
     u64::MAX - n
 }

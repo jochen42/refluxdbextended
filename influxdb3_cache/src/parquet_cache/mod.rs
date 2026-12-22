@@ -586,10 +586,12 @@ impl Cache {
         for item in prune_heap {
             // A victim may have been evicted and re-registered as a new fetch since the
             // scan, so re-check at removal and account only what is actually removed:
-            if let Some((_, entry)) = self
-                .map
-                .remove_if(&Path::from(item.path_ref.as_ref()), |_, e| e.is_success())
-            {
+            // `path_ref` is the string of a `Path`. `Path::from` would encode its
+            // percent signs again and find no entry.
+            let Ok(path) = Path::parse(item.path_ref.as_ref()) else {
+                continue;
+            };
+            if let Some((_, entry)) = self.map.remove_if(&path, |_, e| e.is_success()) {
                 freed += entry.size();
                 n_files += 1;
             }

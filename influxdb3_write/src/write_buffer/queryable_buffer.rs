@@ -22,7 +22,6 @@ use iox_query::chunk_statistics::{NoColumnRanges, create_chunk_statistics};
 use iox_query::exec::Executor;
 use iox_query::frontend::reorg::ReorgPlanner;
 use object_store::Error;
-use object_store::path::Path;
 use observability_deps::tracing::{debug, error, info, warn};
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -325,7 +324,7 @@ impl QueryableBuffer {
                     // referenced anymore.
                     tokio::spawn(async move {
                         let mut retry_count = 0;
-                        let path = Path::from(path.as_ref());
+                        let path = crate::paths::stored_object_path(&path);
                         while retry_count <= 10 {
                             match object_store.delete(&path).await {
                                 Ok(()) => break,
@@ -736,7 +735,7 @@ async fn sort_dedupe_persist(
                 info!("Persisted parquet file: {}", persist_job.path.to_string());
                 if let Some(parquet_cache_oracle) = parquet_cache {
                     let cache_request = CacheRequest::create_immediate_mode_cache_request(
-                        Path::from(persist_job.path.to_string()),
+                        persist_job.path.as_ref().clone(),
                         to_cache,
                     );
                     parquet_cache_oracle.register(cache_request);

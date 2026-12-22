@@ -1002,7 +1002,7 @@ impl CompactionService {
                 .flat_map(|(_, files)| files.iter())
                 .map(|file| file.path.as_ref())
                 .filter(|path| is_compacted_parquet(path) && !live.contains(path))
-                .map(ObjPath::from)
+                .map(crate::paths::stored_object_path)
                 .collect();
             if !replaced.is_empty() && replaced.len() + files.len() > max_deletes {
                 break;
@@ -1844,7 +1844,7 @@ impl CompactionService {
         let compaction_id = compaction_id.to_string();
         let old_paths: Vec<ObjPath> = old_files
             .iter()
-            .map(|f| ObjPath::from(f.path.as_ref()))
+            .map(|f| crate::paths::stored_object_path(&f.path))
             .collect();
         let object_store = Arc::clone(&self.object_store);
         let deletes = self.metrics.input_deletes.clone();
@@ -3052,9 +3052,10 @@ mod tests {
         }
     }
 
-    /// The path of the replaced file `file` of manifest `manifest`.
+    /// The path of the replaced file `file` of manifest `manifest`. The table
+    /// has quotes in its name.
     fn replaced_path(manifest: usize, file: usize) -> String {
-        format!("test-host/dbs/1/1/gen2/2026-01-01/00-00/m{manifest:03}-f{file}.parquet")
+        format!("test-host/dbs/d-1/%22t%22-1/gen2/2026-01-01/00-00/m{manifest:03}-f{file}.parquet")
     }
 
     /// A service with the cold GC on, `manifests` manifests that each name two
@@ -3095,7 +3096,10 @@ mod tests {
             snapshot.removed_files = removed;
             for f in 0..2 {
                 store
-                    .put(&ObjPath::from(replaced_path(m, f)), Bytes::from("x").into())
+                    .put(
+                        &ObjPath::parse(replaced_path(m, f)).unwrap(),
+                        Bytes::from("x").into(),
+                    )
                     .await
                     .unwrap();
             }

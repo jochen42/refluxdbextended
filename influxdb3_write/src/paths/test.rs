@@ -449,3 +449,13 @@ fn test_snapshot_checkpoint_path_errors(#[case] path: &str, #[case] expected_err
         "Expected error type {expected_error:?}, got {err:?}",
     );
 }
+
+#[test]
+fn a_stored_path_names_the_same_object() {
+    let object = ObjPath::from("host/dbs/a b-1/\"t%\"-2/gen2/2026-01-01/00-00/x.parquet");
+    assert_eq!(
+        object.as_ref(),
+        "host/dbs/a b-1/%22t%25%22-2/gen2/2026-01-01/00-00/x.parquet"
+    );
+    assert_eq!(stored_object_path(object.as_ref()), object);
+}

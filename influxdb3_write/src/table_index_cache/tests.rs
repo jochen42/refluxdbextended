@@ -1,4 +1,5 @@
 use super::*;
+use object_store::path::Path as ObjPath;
 
 use std::collections::BTreeSet;
 

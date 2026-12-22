@@ -11,6 +11,7 @@ use iox_query::exec::{ExecutorConfig, PerQueryMemoryPoolConfig};
 use iox_time::{MockProvider, Time, TimeProvider};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
+use object_store::path::Path;
 use parquet::arrow::arrow_reader;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet_file::storage::{ParquetStorage, StorageId};

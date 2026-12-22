@@ -15,7 +15,7 @@ use std::{
 use futures::TryStreamExt;
 use hashbrown::{HashMap, HashSet};
 use metric::{Registry, U64Gauge};
-use object_store::{ObjectStore, path::Path as ObjPath};
+use object_store::ObjectStore;
 use object_store_utils::RetryableObjectStore;
 use observability_deps::tracing::{debug, info, trace, warn};
 use serde::{Deserialize, Serialize};
@@ -778,7 +778,7 @@ impl TableIndexCache {
 
             // Delete each parquet file
             for parquet_file in index.parquet_files().await {
-                let path = ObjPath::from(parquet_file.path.as_ref());
+                let path = crate::paths::stored_object_path(&parquet_file.path);
                 debug!(
                     path = %path,
                     "Deleting parquet file"
@@ -979,7 +979,7 @@ impl TableIndexCache {
 
         // Delete expired parquet files from object store
         for file in &expired_files {
-            let path = ObjPath::from(file.path.as_ref());
+            let path = crate::paths::stored_object_path(&file.path);
             debug!(
                 path = %path,
                 max_time = file.max_time,
