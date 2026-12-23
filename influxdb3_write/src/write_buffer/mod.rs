@@ -9,6 +9,7 @@ use influxdb3_shutdown::ShutdownToken;
 use tokio::sync::{oneshot, watch::Receiver};
 use trace::span::{MetaValue, SpanRecorder};
 pub mod validator;
+mod write_numbers;
 
 use crate::{
     BufferedWriteRequest, Bufferer, ChunkContainer, ChunkFilter, DistinctCacheManager,
@@ -436,9 +437,7 @@ impl WriteBufferImpl {
         // Compaction manifests don't drive WAL/snapshot sequence numbers.
         // Fail startup when any manifest can't be loaded: without its `removed_files`
         // the compactor re-compacts inputs it already replaced and duplicates rows.
-        for snapshot in persister.load_compaction_snapshots().await? {
-            persisted_files.add_persisted_snapshot_files(snapshot);
-        }
+        persisted_files.add_compaction_manifests(persister.load_compaction_snapshots().await?);
 
         // Multi-node: also fold every peer's published WAL snapshots plus
         // checkpoint-pruned compaction manifests from the shared inventory.
@@ -462,9 +461,7 @@ impl WriteBufferImpl {
                         loaded.tombstones.clone(),
                         loaded.compaction_tombstones.clone(),
                     );
-                    for snapshot in loaded.flatten() {
-                        persisted_files.add_persisted_snapshot_files(snapshot);
-                    }
+                    persisted_files.add_persisted_snapshots(loaded.flatten());
                 }
                 Err(e) => {
                     warn!(

@@ -2,12 +2,15 @@
 //! When queries come in they will combine whatever chunks exist from `QueryableBuffer` with
 //! the persisted files to get the full set of data to query.
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use crate::deleter::ObjectDeleter;
 use crate::table_index_cache::TableIndexCache;
+use crate::write_buffer::write_numbers::WriteNumbers;
 use crate::{ChunkFilter, DatabaseTables};
 use crate::{ParquetFile, PersistedSnapshot, PersistedSnapshotCheckpoint};
+use hashbrown::hash_map::Entry;
 use hashbrown::{HashMap, HashSet};
 use influxdb3_catalog::catalog::Catalog;
 use influxdb3_id::{DbId, SerdeVecMap};
@@ -33,6 +36,9 @@ pub fn sort_by_min_time_desc(files: &mut [ParquetFile]) {
 /// when the compaction got its id later: the compactor takes all overlapping files that it
 /// sees. The id alone does not tell this, because a compaction that runs while the writer
 /// persists gets the higher id for the older rows.
+///
+/// Between two compacted files the ids tell only which one was compacted later. See
+/// [`PersistedFiles::sort_by_write_order`] for the order of their writes.
 pub fn sort_by_persist_order(files: &mut [ParquetFile]) {
     files.sort_by_key(|f| (!is_compacted(f), f.id));
 }
@@ -79,6 +85,9 @@ pub(crate) fn remove_files_by_id(
 #[derive(Debug, Default)]
 pub struct PersistedFiles {
     inner: RwLock<Inner>,
+    /// Which compacted files hold the later writes. Known on a node that has
+    /// the manifests of the compactions, so on the compactor.
+    write_numbers: RwLock<WriteNumbers>,
     table_index_cache: Option<TableIndexCache>,
 }
 
@@ -170,6 +179,7 @@ impl PersistedFiles {
         Self {
             table_index_cache,
             inner: RwLock::new(inner),
+            write_numbers: Default::default(),
         }
     }
 
@@ -189,6 +199,7 @@ impl PersistedFiles {
         Self {
             table_index_cache,
             inner: RwLock::new(inner),
+            write_numbers: Default::default(),
         }
     }
 
@@ -200,6 +211,51 @@ impl PersistedFiles {
     pub fn add_persisted_snapshot_files(&self, persisted_snapshot: PersistedSnapshot) {
         let mut inner = self.inner.write();
         inner.add_persisted_snapshot(persisted_snapshot, None);
+    }
+
+    /// Add the files of many snapshots, in their order. The result is that of
+    /// one [`Self::add_persisted_snapshot_files`] for each of them, in much less
+    /// time. A start uses this.
+    pub fn add_persisted_snapshots(
+        &self,
+        snapshots: impl IntoIterator<Item = impl Borrow<PersistedSnapshot>>,
+    ) {
+        self.inner.write().add_persisted_snapshots(snapshots);
+    }
+
+    /// Add the files of all compaction manifests of this node, and trace which
+    /// of the compacted files hold the later writes. A start calls this once,
+    /// after the snapshots of the writer.
+    pub fn add_compaction_manifests(&self, manifests: Vec<PersistedSnapshot>) {
+        let mut numbers = WriteNumbers::from_manifests(&manifests);
+        self.add_persisted_snapshots(manifests);
+        let live: HashSet<Arc<str>> = self
+            .inner
+            .read()
+            .files
+            .values()
+            .flat_map(|tables| tables.values())
+            .flatten()
+            .map(|file| Arc::clone(&file.path))
+            .collect();
+        numbers.retain(&live);
+        *self.write_numbers.write() = numbers;
+    }
+
+    /// Trace the outputs of a compaction. Call this before they are added and
+    /// their inputs are removed.
+    pub fn trace_compaction(&self, outputs: &[ParquetFile], inputs: &[ParquetFile]) {
+        let mut numbers = self.write_numbers.write();
+        for output in outputs {
+            numbers.trace(output, inputs);
+        }
+        numbers.remove(inputs);
+    }
+
+    /// Put files in the order in which their rows were written, as far as this
+    /// node knows it. Of two files with a row for one key, the later one wins.
+    pub fn sort_by_write_order(&self, files: &mut [ParquetFile]) {
+        self.write_numbers.read().sort(files);
     }
 
     /// Fold a compaction manifest, tagging any tombstone it creates with the
@@ -584,7 +640,7 @@ pub(crate) enum TombstoneGc {
 /// `<wal_seq:010>-<ordinal>.parquet` for ordinal >= 1, the bare name for
 /// ordinal 0. Every split of one snapshot shares the WAL sequence, which is
 /// the only part the tombstone GC keys on.
-fn parse_gen1_path(path: &str) -> Option<(String, u64)> {
+pub(crate) fn parse_gen1_path(path: &str) -> Option<(String, u64)> {
     let node_id = path.split('/').next()?.to_string();
     if node_id.is_empty() {
         return None;
@@ -614,48 +670,15 @@ impl Inner {
             snapshot_count = persisted_snapshots.len(),
             "new_from_persisted_snapshots: starting"
         );
-        let mut file_count: u64 = 0;
-        let mut size_in_mb = 0.0;
-        let mut row_count: u64 = 0;
-        let mut removed_tombstones: HashMap<String, TombstoneGc> = HashMap::new();
-
-        let files = persisted_snapshots.iter().fold(
-            hashbrown::HashMap::new(),
-            |mut files, persisted_snapshot| {
-                // Boot fold: snapshots are applied in deterministic order
-                // (merged checkpoint, then WAL ascending, then compactions
-                // ascending), so a compaction id is not threaded here — gen1
-                // tombstoning by path plus the seeded checkpoint tombstones
-                // cover the reorderable cases.
-                let delta = update_persisted_files_with_snapshot(
-                    persisted_snapshot,
-                    &mut files,
-                    &mut removed_tombstones,
-                    None,
-                );
-                file_count += delta.added_count;
-                file_count = file_count.saturating_sub(delta.removed_count);
-                size_in_mb += as_mb(delta.added_size_bytes);
-                size_in_mb -= as_mb(delta.removed_size_bytes);
-                row_count += delta.added_row_count;
-                row_count = row_count.saturating_sub(delta.removed_row_count);
-                files
-            },
-        );
-
+        let mut inner = Self::default();
+        inner.add_persisted_snapshots(persisted_snapshots.iter());
         trace!(
-            file_count,
-            row_count, size_in_mb, "new_from_persisted_snapshots: completed"
+            file_count = inner.parquet_files_count,
+            row_count = inner.parquet_files_row_count,
+            size_in_mb = inner.parquet_files_size_mb,
+            "new_from_persisted_snapshots: completed"
         );
-        Self {
-            files,
-            parquet_files_count: file_count,
-            parquet_files_row_count: row_count,
-            parquet_files_size_mb: size_in_mb,
-            deleted_data: HashMap::new(),
-            removed_tombstones,
-            eviction_tombstones: std::collections::VecDeque::new(),
-        }
+        inner
     }
 
     /// Create from checkpoints and additional (newer) snapshots.
@@ -683,9 +706,7 @@ impl Inner {
 
         // Apply additional snapshots (deterministic boot order, no compaction
         // id threaded — see `new_from_persisted_snapshots`).
-        for snapshot in additional_snapshots {
-            inner.add_persisted_snapshot(snapshot, None);
-        }
+        inner.add_persisted_snapshots(additional_snapshots);
 
         debug!(
             file_count = inner.parquet_files_count,
@@ -711,6 +732,77 @@ impl Inner {
             &mut self.removed_tombstones,
             source_compaction_id,
         );
+        self.apply_delta(delta);
+    }
+
+    /// Fold many snapshots, in their order, with the same result as one
+    /// [`Self::add_persisted_snapshot`] for each of them (without a compaction
+    /// id). That call goes over all files of each table that the snapshot
+    /// names. A start folds thousands of snapshots into tables with thousands
+    /// of files, so this builds the index of a table's paths only once.
+    fn add_persisted_snapshots(
+        &mut self,
+        snapshots: impl IntoIterator<Item = impl Borrow<PersistedSnapshot>>,
+    ) {
+        let mut tables: HashMap<(DbId, TableId), IndexedTableFiles> = HashMap::new();
+        for snapshot in snapshots {
+            let snapshot = snapshot.borrow();
+            let mut delta = SnapshotFoldDelta::default();
+            for (db_id, db_tables) in snapshot.databases.iter() {
+                let live = self.files.entry(*db_id).or_default();
+                for (table_id, new_files) in db_tables.tables.iter() {
+                    let table = tables.entry((*db_id, *table_id)).or_insert_with(|| {
+                        IndexedTableFiles::new(std::mem::take(live.entry(*table_id).or_default()))
+                    });
+                    for file in new_files {
+                        // See `update_persisted_files_with_snapshot`.
+                        if !self.removed_tombstones.contains_key(file.path.as_ref())
+                            && table.add(file)
+                        {
+                            delta.added(file);
+                        }
+                    }
+                }
+            }
+            for (db_id, db_tables) in snapshot.removed_files.iter() {
+                for (table_id, removed_files) in db_tables.tables.iter() {
+                    let mut table = match tables.entry((*db_id, *table_id)) {
+                        Entry::Occupied(entry) => Some(entry.into_mut()),
+                        Entry::Vacant(entry) => self
+                            .files
+                            .get_mut(db_id)
+                            .and_then(|live| live.get_mut(table_id))
+                            .map(|files| {
+                                entry.insert(IndexedTableFiles::new(std::mem::take(files)))
+                            }),
+                    };
+                    let mut present: HashSet<&str> = HashSet::new();
+                    for file in removed_files {
+                        if let Some(table) = table.as_mut()
+                            && table.remove(&file.path, |removed| delta.removed(removed))
+                        {
+                            present.insert(file.path.as_ref());
+                        }
+                    }
+                    add_removal_tombstones(
+                        removed_files,
+                        |path| present.contains(path),
+                        &mut self.removed_tombstones,
+                        None,
+                    );
+                }
+            }
+            self.apply_delta(delta);
+        }
+        for ((db_id, table_id), table) in tables {
+            self.files
+                .entry(db_id)
+                .or_default()
+                .insert(table_id, table.into_files());
+        }
+    }
+
+    fn apply_delta(&mut self, delta: SnapshotFoldDelta) {
         self.parquet_files_count += delta.added_count;
         self.parquet_files_count = self.parquet_files_count.saturating_sub(delta.removed_count);
         self.parquet_files_row_count += delta.added_row_count;
@@ -872,6 +964,106 @@ struct SnapshotFoldDelta {
     removed_row_count: u64,
 }
 
+impl SnapshotFoldDelta {
+    fn added(&mut self, file: &ParquetFile) {
+        self.added_count += 1;
+        self.added_size_bytes += file.size_bytes;
+        self.added_row_count += file.row_count;
+    }
+
+    fn removed(&mut self, file: &ParquetFile) {
+        self.removed_count += 1;
+        self.removed_size_bytes += file.size_bytes;
+        self.removed_row_count += file.row_count;
+    }
+}
+
+/// The files of one table with an index of their paths, for
+/// [`Inner::add_persisted_snapshots`]. The files keep their order.
+#[derive(Debug, Default)]
+struct IndexedTableFiles {
+    files: Vec<Option<ParquetFile>>,
+    by_path: HashMap<Arc<str>, usize>,
+    /// Further copies of a path. Only the list at the start can have them.
+    copies: HashMap<Arc<str>, Vec<usize>>,
+}
+
+impl IndexedTableFiles {
+    fn new(files: Vec<ParquetFile>) -> Self {
+        let mut table = Self::default();
+        for (at, file) in files.iter().enumerate() {
+            if table.by_path.contains_key(&file.path) {
+                table
+                    .copies
+                    .entry(Arc::clone(&file.path))
+                    .or_default()
+                    .push(at);
+            } else {
+                table.by_path.insert(Arc::clone(&file.path), at);
+            }
+        }
+        table.files = files.into_iter().map(Some).collect();
+        table
+    }
+
+    /// Add a file, if there is none with its path. True if it was added.
+    fn add(&mut self, file: &ParquetFile) -> bool {
+        if self.by_path.contains_key(&file.path) {
+            return false;
+        }
+        self.by_path
+            .insert(Arc::clone(&file.path), self.files.len());
+        self.files.push(Some(file.clone()));
+        true
+    }
+
+    /// Remove every copy of a path. True if there was one.
+    fn remove(&mut self, path: &Arc<str>, mut on_removed: impl FnMut(&ParquetFile)) -> bool {
+        let Some(first) = self.by_path.remove(path) else {
+            return false;
+        };
+        let copies = self.copies.remove(path).unwrap_or_default();
+        for at in std::iter::once(first).chain(copies) {
+            if let Some(file) = self.files[at].take() {
+                on_removed(&file);
+            }
+        }
+        true
+    }
+
+    fn into_files(self) -> Vec<ParquetFile> {
+        self.files.into_iter().flatten().collect()
+    }
+}
+
+/// A removal target that was not present (absent because reordered ahead of its
+/// add) becomes a tombstone so the later add is suppressed. Present-and-removed
+/// targets need none, which keeps the set bounded under normal compaction. gen1
+/// writer paths GC against the WAL high-water; gen2+ compactor paths GC against
+/// the removing compaction's id.
+fn add_removal_tombstones(
+    removed_files: &[ParquetFile],
+    was_present: impl Fn(&str) -> bool,
+    tombstones: &mut HashMap<String, TombstoneGc>,
+    source_compaction_id: Option<&str>,
+) {
+    for f in removed_files {
+        if was_present(&f.path) {
+            continue;
+        }
+        let gc = if let Some((node_id, wal_seq)) = parse_gen1_path(&f.path) {
+            Some(TombstoneGc::WalSeq { node_id, wal_seq })
+        } else {
+            source_compaction_id.map(|id| TombstoneGc::Compaction {
+                removing_id: id.to_string(),
+            })
+        };
+        if let Some(gc) = gc {
+            tombstones.insert(f.path.to_string(), gc);
+        }
+    }
+}
+
 /// Merges parquet files from a [`PersistedSnapshot`] into the db/table hierarchy.
 ///
 /// Files are identified by their object-store path everywhere: `ParquetFileId`
@@ -917,9 +1109,7 @@ fn update_persisted_files_with_snapshot(
                             continue;
                         }
                         if seen_paths.insert(Arc::clone(&file.path)) {
-                            delta.added_count += 1;
-                            delta.added_size_bytes += file.size_bytes;
-                            delta.added_row_count += file.row_count;
+                            delta.added(file);
                             table_files.push(file.clone());
                         }
                     }
@@ -966,9 +1156,7 @@ fn update_persisted_files_with_snapshot(
                     {
                         table_files.retain(|f| {
                             if remove_paths.contains(f.path.as_ref()) {
-                                delta.removed_count += 1;
-                                delta.removed_size_bytes += f.size_bytes;
-                                delta.removed_row_count += f.row_count;
+                                delta.removed(f);
                                 false
                             } else {
                                 true
@@ -976,27 +1164,12 @@ fn update_persisted_files_with_snapshot(
                         });
                     }
 
-                    // A removal target that was NOT present (absent because
-                    // reordered ahead of its add) becomes a tombstone so the
-                    // later add is suppressed. Present-and-removed targets need
-                    // none — keeps the set bounded under normal compaction.
-                    // gen1 writer paths GC against the WAL high-water; gen2+
-                    // compactor paths GC against the removing compaction's id.
-                    for f in remove_parquet_files {
-                        if present_targets.contains(&f.path) {
-                            continue;
-                        }
-                        let gc = if let Some((node_id, wal_seq)) = parse_gen1_path(&f.path) {
-                            Some(TombstoneGc::WalSeq { node_id, wal_seq })
-                        } else {
-                            source_compaction_id.map(|id| TombstoneGc::Compaction {
-                                removing_id: id.to_string(),
-                            })
-                        };
-                        if let Some(gc) = gc {
-                            tombstones.insert(f.path.to_string(), gc);
-                        }
-                    }
+                    add_removal_tombstones(
+                        remove_parquet_files,
+                        |path| present_targets.contains(path),
+                        tombstones,
+                        source_compaction_id,
+                    );
                 });
         });
 

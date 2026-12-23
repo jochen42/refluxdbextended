@@ -1,7 +1,7 @@
 use crate::chunk::BufferChunk;
 use crate::paths::ParquetFilePath;
 use crate::persister::Persister;
-use crate::write_buffer::persisted_files::{PersistedFiles, sort_by_persist_order};
+use crate::write_buffer::persisted_files::PersistedFiles;
 use crate::write_buffer::table_buffer::TableBuffer;
 use crate::{ChunkFilter, ParquetFile, ParquetFileId, PersistedSnapshot, PersistedSnapshotVersion};
 use anyhow::Context;
@@ -143,7 +143,7 @@ impl QueryableBuffer {
             );
             (chunks, parquet_files)
         };
-        sort_by_persist_order(&mut parquet_files);
+        self.persisted_files.sort_by_write_order(&mut parquet_files);
 
         Ok((chunks, parquet_files))
     }

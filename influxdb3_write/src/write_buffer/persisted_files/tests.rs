@@ -612,6 +612,117 @@ fn test_get_files_with_filters() {
     }
 }
 
+/// Folding many snapshots at once gives the same state as folding them one by
+/// one: files and their order, metrics, and tombstones. The input has files
+/// that are added twice, removed before their add, removed twice, and copies of
+/// one path in the list at the start.
+#[test]
+fn many_snapshots_at_once_give_the_state_of_one_by_one() {
+    for seed in 1..=200u64 {
+        let mut state = seed;
+        let mut random = |below: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % below
+        };
+        let file = |random: &mut dyn FnMut(u64) -> u64| {
+            let n = random(40);
+            let path = match n % 3 {
+                0 => format!("node-0/dbs/0/0/2026-12-01/00-00/{n:010}.parquet"),
+                1 => format!("node-0/dbs/0/0/gen2/2026-12-01/00-00/{n}.parquet"),
+                _ => format!("other/{n}.parquet"),
+            };
+            ParquetFile {
+                id: ParquetFileId::from(n),
+                path: path.into(),
+                size_bytes: 1_000_000 * (n + 1),
+                row_count: n + 1,
+                chunk_time: 0,
+                min_time: n as i64,
+                max_time: n as i64,
+            }
+        };
+        let place = |random: &mut dyn FnMut(u64) -> u64| {
+            (
+                DbId::from(random(2) as u32),
+                TableId::from(random(2) as u32),
+            )
+        };
+        let mut start = Inner::default();
+        for _ in 0..random(12) {
+            let (db_id, table_id) = place(&mut random);
+            let file = file(&mut random);
+            start.parquet_files_count += 1;
+            start.parquet_files_row_count += file.row_count;
+            start.parquet_files_size_mb += as_mb(file.size_bytes);
+            start
+                .files
+                .entry(db_id)
+                .or_default()
+                .entry(table_id)
+                .or_default()
+                .push(file);
+        }
+        let mut one_by_one = Inner {
+            files: start.files.clone(),
+            ..Default::default()
+        };
+        one_by_one.parquet_files_count = start.parquet_files_count;
+        one_by_one.parquet_files_row_count = start.parquet_files_row_count;
+        one_by_one.parquet_files_size_mb = start.parquet_files_size_mb;
+
+        let snapshots: Vec<PersistedSnapshot> = (0..30)
+            .map(|n| {
+                let mut snapshot = build_snapshot(vec![], n, n, n);
+                for _ in 0..random(4) {
+                    let (db_id, table_id) = place(&mut random);
+                    snapshot.add_parquet_file(db_id, table_id, file(&mut random));
+                }
+                for _ in 0..random(4) {
+                    let (db_id, table_id) = place(&mut random);
+                    snapshot
+                        .removed_files
+                        .entry(db_id)
+                        .or_default()
+                        .tables
+                        .entry(table_id)
+                        .or_default()
+                        .push(file(&mut random));
+                }
+                snapshot
+            })
+            .collect();
+
+        for snapshot in snapshots.clone() {
+            one_by_one.add_persisted_snapshot(snapshot, None);
+        }
+        let mut at_once = start;
+        at_once.add_persisted_snapshots(snapshots);
+
+        assert_eq!(one_by_one.files, at_once.files, "seed {seed}");
+        assert_eq!(one_by_one.parquet_files_count, at_once.parquet_files_count);
+        assert_eq!(
+            one_by_one.parquet_files_row_count,
+            at_once.parquet_files_row_count
+        );
+        assert_eq!(
+            one_by_one.parquet_files_size_mb,
+            at_once.parquet_files_size_mb
+        );
+        let tombstones = |inner: &Inner| {
+            let mut all: Vec<String> = inner
+                .removed_tombstones
+                .iter()
+                .map(|(path, gc)| format!("{path} {gc:?}"))
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(tombstones(&one_by_one), tombstones(&at_once), "seed {seed}");
+    }
+}
+
 fn build_persisted_snapshots() -> Vec<PersistedSnapshot> {
     let mut all_persisted_snapshot_files = Vec::new();
     let parquet_files_1 = build_parquet_files("file_", 5);

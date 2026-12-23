@@ -221,6 +221,7 @@ async fn writes_for_one_key_are_one_row() {
     overlapping_files_are_merged_into_files_that_do_not_overlap().await;
     a_merge_waits_and_a_late_file_does_not_start_the_wait_again().await;
     a_compacted_file_of_an_old_version_is_written_again().await;
+    the_later_write_wins_also_when_the_older_rows_were_compacted_later().await;
     manifests_of_jobs_that_run_together_have_ids_in_the_order_of_publication().await;
     the_cold_gc_deletes_replaced_files_after_the_window().await;
     the_inventory_checkpoint_has_only_tombstones_above_the_wal_file_mark().await;
@@ -842,6 +843,109 @@ async fn a_compacted_file_of_an_old_version_is_written_again() {
     // starts later with the same time.
     assert_eq!(compact(&rewriting).await, 0);
     assert_eq!(compact(&service(Some(seconds(2_000)))).await, 0);
+}
+
+/// Old versions left compacted files that overlap, and the file with the older
+/// rows can be the one that was compacted later. The later write wins, in a
+/// query and in the file that the repair writes.
+async fn the_later_write_wins_also_when_the_older_rows_were_compacted_later() {
+    let TestEnv {
+        object_store,
+        catalog,
+        persister,
+        metric_registry,
+        executor,
+        write_buffer,
+    } = setup().await;
+    let db_id = catalog.db_name_to_id(DB).unwrap();
+
+    // The first write of the key 130 has the value 1, the second the value 2.
+    let mut versions = Vec::new();
+    for lp in [
+        format!("{TABLE} a=1i 120\n{TABLE} a=1i 130"),
+        format!("{TABLE} a=2i 130\n{TABLE} a=2i 140"),
+    ] {
+        write_and_snapshot(&write_buffer, &lp).await;
+        let table_id = catalog
+            .db_schema(DB)
+            .unwrap()
+            .table_definition(TABLE)
+            .unwrap()
+            .table_id;
+        let persisted = write_buffer.persisted_files();
+        let gen1 = persisted.get_files(db_id, table_id);
+        assert_eq!(gen1.len(), 1);
+        let rows = read_table(&write_buffer, &catalog, &executor).await;
+        persisted.remove_persisted_files(&db_id, &table_id, &gen1);
+        versions.push((table_id, gen1, rows));
+    }
+    let table_id = versions[0].0;
+    let persisted = write_buffer.persisted_files();
+
+    // The second write is compacted first, so its file has the lower id.
+    let mut compactions = Vec::new();
+    for (written_at, (_, gen1, rows)) in [(1_000, &versions[1]), (1_001, &versions[0])] {
+        let mut bytes = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
+        writer.write(rows).unwrap();
+        writer.close().unwrap();
+        let compaction_id =
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, written_at, 0));
+        let path = format!(
+            "{}/dbs/{DB}-{}/{TABLE}-{}/gen2/1970-01-01/00-00/{compaction_id}.parquet",
+            persister.node_identifier_prefix(),
+            db_id.get(),
+            table_id.get(),
+        );
+        let file = influxdb3_write::ParquetFile {
+            id: influxdb3_id::ParquetFileId::new(),
+            path: path.as_str().into(),
+            size_bytes: bytes.len() as u64,
+            row_count: rows.num_rows() as u64,
+            chunk_time: 0,
+            min_time: gen1[0].min_time,
+            max_time: gen1[0].max_time,
+        };
+        object_store
+            .put(&object_store::path::Path::from(path), bytes.into())
+            .await
+            .unwrap();
+        persisted.add_persisted_file(&db_id, &table_id, &file);
+        compactions.push((file, gen1.clone()));
+    }
+
+    // The ids alone give the older value.
+    let rows = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(a_at(&rows, 130), Some(1));
+    for (file, inputs) in &compactions {
+        persisted.trace_compaction(std::slice::from_ref(file), inputs);
+    }
+    let rows = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(a_at(&rows, 130), Some(2));
+
+    let mut config = merge_config(Duration::ZERO);
+    config.rewrite_compacted_before = Some(iox_time::Time::from_timestamp_nanos(2_000_000_000_000));
+    let repair = CompactionService::new(
+        config,
+        Arc::clone(&catalog),
+        Arc::clone(&write_buffer) as Arc<dyn WriteBuffer>,
+        Arc::clone(&persister),
+        Arc::clone(&executor),
+        Arc::clone(&object_store),
+        Arc::new(MockProvider::new(iox_time::Time::from_timestamp_nanos(
+            3_000_000_000_000,
+        ))) as Arc<dyn iox_time::TimeProvider>,
+        ShutdownManager::new_testing().register("test"),
+        Arc::clone(&metric_registry),
+    );
+    assert_eq!(compact(&repair).await, 1);
+    assert_eq!(persisted.get_files(db_id, table_id).len(), 1);
+    let rows = read_table(&write_buffer, &catalog, &executor).await;
+    assert_eq!(rows.num_rows(), 3);
+    assert_eq!(a_at(&rows, 120), Some(1));
+    assert_eq!(a_at(&rows, 130), Some(2));
+    assert_eq!(a_at(&rows, 140), Some(2));
 }
 
 /// Two jobs run at the same time: a long job that starts first and a short job

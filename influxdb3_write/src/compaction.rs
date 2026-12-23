@@ -1565,11 +1565,14 @@ impl CompactionService {
         let mut chunks = Vec::with_capacity(files.len());
 
         // For rows with one key, the chunk with the higher order wins. Give the
-        // order in persist order, as the query path does. The job's files are in
+        // order in write order, as the query path does. The job's files are in
         // time order, and with that order a compaction could bring back a value
         // that a later write had replaced.
         let mut files = files.to_vec();
-        sort_by_persist_order(&mut files);
+        match Arc::downcast::<PersistedFiles>(self.write_buffer.persisted_files()) {
+            Ok(persisted_files) => persisted_files.sort_by_write_order(&mut files),
+            Err(_) => sort_by_persist_order(&mut files),
+        }
 
         for (i, file) in files.iter().enumerate() {
             let mut chunk = crate::write_buffer::parquet_chunk_from_file(
@@ -1710,6 +1713,7 @@ impl CompactionService {
         let any_arc = self.write_buffer.persisted_files();
         match Arc::downcast::<PersistedFiles>(any_arc) {
             Ok(persisted_files) => {
+                persisted_files.trace_compaction(new_files, old_files);
                 for file in new_files {
                     persisted_files.add_persisted_file(&job.database_id, &job.table_id, file);
                 }
