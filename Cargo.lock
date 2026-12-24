@@ -3816,6 +3816,7 @@ dependencies = [
  "http 1.5.0",
  "humantime",
  "iox_query",
+ "iox_query_params",
  "iox_time",
  "itertools 0.13.0",
  "libc",

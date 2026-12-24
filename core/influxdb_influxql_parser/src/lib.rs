@@ -17,6 +17,7 @@ mod test_util;
 pub mod common;
 pub mod create;
 pub mod delete;
+mod depth;
 pub mod drop;
 pub mod explain;
 pub mod expression;
@@ -48,7 +49,12 @@ pub mod visit_mut;
 pub type ParseResult = Result<Vec<Statement>, ParseError>;
 
 /// Parse the input into a set of InfluxQL statements.
+///
+/// Fails for a statement that is nested too deeply to be parsed and planned
+/// without a stack overflow.
 pub fn parse_statements(input: &str) -> ParseResult {
+    depth::check(input)?;
+
     let mut res = Vec::new();
     let mut i: &str = input;
 

@@ -8,6 +8,7 @@ pub mod query_tracing;
 pub mod series_limit;
 pub mod sleep;
 pub(crate) mod split;
+mod sql_depth;
 use datafusion_util::config::register_iox_object_store;
 pub use executor::DedicatedExecutor;
 use jemalloc_stats::AllocationMonitor;

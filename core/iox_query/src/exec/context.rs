@@ -7,6 +7,7 @@ use super::{
     series_limit::{SeriesLimit, plan_series_limit},
     sleep::SleepNode,
     split::StreamSplitNode,
+    sql_depth::check_sql_depth,
 };
 use crate::{
     Extension,
@@ -500,6 +501,7 @@ impl IOxSessionContext {
     pub async fn sql_to_logical_plan(&self, sql: &str) -> Result<LogicalPlan> {
         let ctx = self.child_ctx("sql_to_logical_plan");
         debug!(text=%sql, "planning SQL query");
+        check_sql_depth(sql, ctx.inner())?;
         let task_ctx = ctx.inner().task_ctx();
         let config_ext = task_ctx
             .session_config()

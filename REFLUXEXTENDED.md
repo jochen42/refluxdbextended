@@ -727,6 +727,22 @@ total spill disk (`0` = DataFusion's 100 GB default). Spill is **opt-in**
 (default `Disabled` preserves prior behavior). The write/persist executor keeps
 an unbounded pool and never spills.
 
+### Query depth limit
+
+Parsing and planning walk a query recursively, so a long chain (`a + b + …`,
+`OR`, `UNION ALL`, joins) can overflow a thread's stack and end the process.
+With the default 2 MiB stack a chain of 800 to 3,200 terms was enough. Two
+measures prevent this, for SQL and InfluxQL:
+
+- The tokio threads have a 32 MiB stack (`QUERY_THREAD_STACK_SIZE`). It is only
+  reserved. On releases without it, `RUST_MIN_STACK=33554432` has that effect.
+- A query deeper than 2,000 levels (`MAX_QUERY_DEPTH`) is refused with HTTP 400
+  before it is parsed. `iox_query_params::depth` estimates the depth from the
+  tokens. Wide queries (columns, `IN` lists, `CASE` branches) are not deep.
+
+The limit protects the process, not the CPU: planning a chain just below the
+limit can take more than 10 s.
+
 ---
 
 ## 13. Observability

@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use iox_query_params::depth::QUERY_THREAD_STACK_SIZE;
 use paste::paste;
 
 /// Tokio runtime type.
@@ -188,6 +189,9 @@ macro_rules! tokio_rt_config {
                     builder.thread_name_fn(move || {
                         format!("InfluxDB 3 Core Tokio {} {}", name, thread_counter.fetch_add(1, Ordering::SeqCst))
                     });
+
+                    // Queries are planned recursively, both here and on the IO runtime.
+                    builder.thread_stack_size(QUERY_THREAD_STACK_SIZE);
 
                     // worker thread count
                     let num_threads = match self.num_threads {

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 # core crate dependencies
 iox_query = { path = "../core/iox_query" }
+iox_query_params = { path = "../core/iox_query_params" }
 object_store_limit = { path = "../object_store_limit" }
 observability_deps = { path = "../core/observability_deps" }
 tracker = { path = "../core/tracker" }
