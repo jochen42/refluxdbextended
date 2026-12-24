@@ -1655,7 +1655,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -1709,7 +1709,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1733,7 +1733,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1755,7 +1755,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "ahash",
  "arrow",
@@ -1778,7 +1778,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "futures",
  "log",
@@ -1788,7 +1788,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-compression",
@@ -1822,7 +1822,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -1845,7 +1845,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1867,7 +1867,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1888,7 +1888,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1917,12 +1917,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 
 [[package]]
 name = "datafusion-execution"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1942,7 +1942,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1964,7 +1964,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -1976,7 +1976,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2005,7 +2005,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "ahash",
  "arrow",
@@ -2025,7 +2025,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "ahash",
  "arrow",
@@ -2037,7 +2037,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2059,7 +2059,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2074,7 +2074,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2091,7 +2091,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2100,7 +2100,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2110,7 +2110,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "chrono",
@@ -2129,7 +2129,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "ahash",
  "arrow",
@@ -2152,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2166,7 +2166,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "ahash",
  "arrow",
@@ -2182,7 +2182,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2200,7 +2200,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "ahash",
  "arrow",
@@ -2230,7 +2230,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "chrono",
@@ -2256,7 +2256,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2266,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2282,7 +2282,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "async-trait",
  "datafusion-common",
@@ -2295,7 +2295,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "52.5.0"
-source = "git+https://github.com/influxdata/arrow-datafusion.git?rev=676dd338f8fe8464a861b5c74ec3c4de8325d382#676dd338f8fe8464a861b5c74ec3c4de8325d382"
+source = "git+https://github.com/jochen42/arrow-datafusion.git?rev=e892170b10d56df593e65ea05141278272dad67e#e892170b10d56df593e65ea05141278272dad67e"
 dependencies = [
  "arrow",
  "bigdecimal",

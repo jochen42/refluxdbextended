@@ -61,6 +61,68 @@ async fn api_v3_query_sql() {
     }
 }
 
+/// The optimizer dropped one of two neighbouring SELECTs with equal lists
+/// (apache/datafusion#24686), and the result was wrong without an error.
+#[tokio::test]
+async fn nested_selects_with_equal_lists_all_count() {
+    let server = TestServer::spawn().await;
+    server
+        .write_lp_to_db("foo", "t v=1,w=10 1\nt v=3,w=30 2", Precision::Second)
+        .await
+        .unwrap();
+
+    for (query, expected) in [
+        (
+            "SELECT x + x AS x FROM (SELECT x + x AS x FROM \
+             (SELECT value AS x FROM generate_series(1, 1)))",
+            json!([{"x": 4}]),
+        ),
+        (
+            "SELECT v * 2 AS v FROM (SELECT v * 2 AS v FROM (SELECT v * 2 AS v FROM t)) \
+             ORDER BY v",
+            json!([{"v": 8.0}, {"v": 24.0}]),
+        ),
+        (
+            "SELECT v + 1 AS v FROM (SELECT v + 1 AS v FROM (SELECT v + 1 AS v FROM \
+             (SELECT w AS v FROM t))) ORDER BY v",
+            json!([{"v": 13.0}, {"v": 33.0}]),
+        ),
+        (
+            "SELECT time, v * 2 AS v FROM (SELECT time, v * 2 AS v FROM \
+             (SELECT time, v * 2 AS v FROM t)) ORDER BY time",
+            json!([{"time": "1970-01-01T00:00:01", "v": 8.0},
+                   {"time": "1970-01-01T00:00:02", "v": 24.0}]),
+        ),
+        (
+            "SELECT v * 2 AS v FROM (SELECT v * 2 AS v FROM (SELECT sum(v) AS v FROM t))",
+            json!([{"v": 16.0}]),
+        ),
+        (
+            "SELECT v * 2 AS v FROM (SELECT v * 2 AS v FROM (SELECT v * 2 AS v FROM t) \
+             WHERE v > 3)",
+            json!([{"v": 24.0}]),
+        ),
+        (
+            "SELECT b AS a, a AS b FROM (SELECT b AS a, a AS b FROM \
+             (SELECT w AS a, v AS b FROM t)) ORDER BY a",
+            json!([{"a": 10.0, "b": 1.0}, {"a": 30.0, "b": 3.0}]),
+        ),
+        (
+            "WITH a AS (SELECT v * 2 AS v FROM t), b AS (SELECT v * 2 AS v FROM a) \
+             SELECT v * 2 AS v FROM b ORDER BY v",
+            json!([{"v": 8.0}, {"v": 24.0}]),
+        ),
+    ] {
+        let result = server
+            .api_v3_query_sql(&[("db", "foo"), ("q", query), ("format", "json")])
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(expected, result, "{query}");
+    }
+}
+
 #[tokio::test]
 async fn api_v3_query_sql_not_found() {
     let server = TestServer::spawn().await;

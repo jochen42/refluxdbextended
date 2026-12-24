@@ -743,6 +743,15 @@ measures prevent this, for SQL and InfluxQL:
 The limit protects the process, not the CPU: planning a chain just below the
 limit can take more than 10 s.
 
+### Nested SELECTs with equal lists
+
+DataFusion before 56 drops one of two neighbouring `SELECT`s in unaliased
+subqueries when their lists are equal, also when the second one changes the
+result (`SELECT v*2 AS v FROM (SELECT v*2 AS v FROM (…))`). The result was wrong
+without an error. The workspace therefore pins DataFusion to
+`jochen42/arrow-datafusion`: influxdata's revision plus the fix of
+apache/datafusion#24686. Test: `nested_selects_with_equal_lists_all_count`.
+
 ---
 
 ## 13. Observability

@@ -152,7 +152,7 @@ license-files = [
 ]
 
 [sources.allow-org]
-github = ["influxdata"]
+github = ["influxdata", "jochen42"]
 
 [bans]
 multiple-versions = "allow"
