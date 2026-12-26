@@ -20,6 +20,9 @@ use std::{str::FromStr, sync::Arc};
 use tokio::sync::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+/// How many WAL files the cleanup after a snapshot deletes at the same time.
+const WAL_DELETE_CONCURRENCY: usize = 16;
+
 #[derive(Debug)]
 pub struct CreateWalObjectStoreArgs<'a> {
     pub time_provider: Arc<dyn TimeProvider>,
@@ -361,9 +364,19 @@ impl WalObjectStore {
             if flush_buffer.wal_buffer.is_empty() && !force_snapshot {
                 return None;
             }
-            flush_buffer
-                .flush_buffer_into_contents_and_responses(force_snapshot)
-                .await
+            // An earlier snapshot holds the permit until its files are persisted
+            // and its old WAL files are deleted, which can take minutes. Every
+            // write needs the flush-buffer lock, so never wait for the permit
+            // here. Without it this flush only writes its WAL file. The WAL
+            // periods stay in the tracker, and a later flush snapshots them.
+            let snapshot_permit = flush_buffer.try_acquire_snapshot_permit();
+            if snapshot_permit.is_none() && force_snapshot {
+                info!("an earlier snapshot is still running, not forcing another one now");
+                if flush_buffer.wal_buffer.is_empty() {
+                    return None;
+                }
+            }
+            flush_buffer.flush_buffer_into_contents_and_responses(force_snapshot, snapshot_permit)
         };
         let wal_path = wal_path(&self.node_identifier_prefix, wal_contents.wal_file_number);
         let data = crate::serialize::serialize_to_file_bytes(&wal_contents)
@@ -565,44 +578,47 @@ impl WalObjectStore {
                 "more wal files than num files to keep around"
             );
 
-            for idx in oldest..last_to_delete {
-                let path = wal_path(
-                    &self.node_identifier_prefix,
-                    WalFileSequenceNumber::new(idx),
-                );
-                debug!(?path, "deleting wal file");
-
-                loop {
-                    // if there are errors in between we are changing oldest to
-                    // last_to_delete, this could potentially leave dangling wal
-                    // files that this running process won't be able to catch.
-                    // On restart however that should clamp oldest back to first
-                    // dangling wal file and continue. This is the only way to
-                    // address these dangling wal files.
-                    //
-                    // TODO: Maybe need a separate issue to address any of those left
-                    //       over wal files?
-                    match self.object_store.delete(&path).await {
-                        Ok(_) => break,
-                        Err(object_store::Error::Generic { store, source }) => {
-                            error!(%store, %source, "error deleting wal file");
-                            // hopefully just a temporary error, keep trying until we succeed
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                        Err(e) => {
-                            // this must be configuration or file not there error or something else,
-                            // log it and move on
-                            error!(%e, "error deleting wal file");
-                            break;
-                        }
-                    }
-                }
-            }
+            futures_util::stream::iter(oldest..last_to_delete)
+                .for_each_concurrent(WAL_DELETE_CONCURRENCY, |idx| {
+                    self.delete_wal_file(WalFileSequenceNumber::new(idx))
+                })
+                .await;
 
             self.wal_remover.update_oldest_wal_num(last_to_delete);
         }
         // release the permit so the next snapshot can be run when the time comes
         drop(snapshot_permit);
+    }
+
+    async fn delete_wal_file(&self, wal_file_number: WalFileSequenceNumber) {
+        let path = wal_path(&self.node_identifier_prefix, wal_file_number);
+        debug!(?path, "deleting wal file");
+
+        loop {
+            // if there are errors in between we are changing oldest to
+            // last_to_delete, this could potentially leave dangling wal
+            // files that this running process won't be able to catch.
+            // On restart however that should clamp oldest back to first
+            // dangling wal file and continue. This is the only way to
+            // address these dangling wal files.
+            //
+            // TODO: Maybe need a separate issue to address any of those left
+            //       over wal files?
+            match self.object_store.delete(&path).await {
+                Ok(_) => break,
+                Err(object_store::Error::Generic { store, source }) => {
+                    error!(%store, %source, "error deleting wal file");
+                    // hopefully just a temporary error, keep trying until we succeed
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(e) => {
+                    // this must be configuration or file not there error or something else,
+                    // log it and move on
+                    error!(%e, "error deleting wal file");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -775,7 +791,8 @@ impl FlushBuffer {
     }
 
     /// Converts the wal_buffer into contents and resets it. Returns the channels waiting for
-    /// responses. If a snapshot should occur with this flush, a semaphore permit is also returned.
+    /// responses. If a snapshot should occur with this flush, the semaphore permit is also returned.
+    /// Without a `snapshot_permit` there is no snapshot, also if `force_snapshot` is set.
     ///
     /// There are 4 possible scenarios
     /// wal buffer | force_snapshot | outcome
@@ -789,9 +806,10 @@ impl FlushBuffer {
     /// force_snapshot will be called when queryable buffer is
     /// full and that means the wal periods should be present in snapshot
     /// tracker.
-    async fn flush_buffer_into_contents_and_responses(
+    fn flush_buffer_into_contents_and_responses(
         &mut self,
         force_snapshot: bool,
+        snapshot_permit: Option<OwnedSemaphorePermit>,
     ) -> (
         WalContents,
         Vec<oneshot::Sender<WriteResult>>,
@@ -808,24 +826,22 @@ impl FlushBuffer {
             max_time: Timestamp::new(wal_contents.max_timestamp_ns),
             added_at: Some(self.time_provider.now()),
         });
-        let snapshot_details = self.snapshot_tracker.snapshot(force_snapshot);
-        let snapshot = match snapshot_details {
-            Some(snapshot_details) => {
-                wal_contents.snapshot = Some(snapshot_details);
-                Some((snapshot_details, self.acquire_snapshot_permit().await))
-            }
-            None => None,
-        };
+        // Ask the tracker only with a permit: it hands out the next snapshot
+        // sequence number and forgets the periods it returns.
+        let snapshot = snapshot_permit.and_then(|permit| {
+            let snapshot_details = self.snapshot_tracker.snapshot(force_snapshot)?;
+            wal_contents.snapshot = Some(snapshot_details);
+            Some((snapshot_details, permit))
+        });
 
         (wal_contents, responses, snapshot)
     }
 
-    async fn acquire_snapshot_permit(&self) -> OwnedSemaphorePermit {
-        let snapshot_semaphore = Arc::clone(&self.snapshot_semaphore);
-        snapshot_semaphore
-            .acquire_owned()
-            .await
-            .expect("snapshot semaphore permit")
+    /// The permit to run a snapshot, or `None` while an earlier one is running.
+    fn try_acquire_snapshot_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.snapshot_semaphore)
+            .try_acquire_owned()
+            .ok()
     }
 
     fn flush_buffer_with_responses(

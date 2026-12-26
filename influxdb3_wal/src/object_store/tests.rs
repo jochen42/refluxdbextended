@@ -515,6 +515,7 @@ async fn test_flush_buffer_contents() {
     let time_provider = Arc::new(MockProvider::new(Time::from_timestamp_nanos(0)));
     let clone = Arc::clone(&time_provider) as _;
     let snapshot_tracker = SnapshotTracker::new(1, Gen1Duration::new_1m(), None);
+    let permit = || Arc::new(Semaphore::new(1)).try_acquire_owned().ok();
 
     let mut flush_buffer = FlushBuffer::new(
         clone,
@@ -570,9 +571,8 @@ async fn test_flush_buffer_contents() {
 
     // wal buffer not empty, force snapshot set => snapshot (empty wal buffer
     // content then snapshot immediately)
-    let (_, _, maybe_snapshot) = flush_buffer
-        .flush_buffer_into_contents_and_responses(true)
-        .await;
+    let (_, _, maybe_snapshot) =
+        flush_buffer.flush_buffer_into_contents_and_responses(true, permit());
     let (snapshot_details, _) = maybe_snapshot.unwrap();
 
     assert_eq!(
@@ -627,9 +627,8 @@ async fn test_flush_buffer_contents() {
         })])
         .unwrap();
 
-    let (wal_contents, _, maybe_snapshot) = flush_buffer
-        .flush_buffer_into_contents_and_responses(false)
-        .await;
+    let (wal_contents, _, maybe_snapshot) =
+        flush_buffer.flush_buffer_into_contents_and_responses(false, permit());
 
     assert_eq!(1, wal_contents.ops.len());
     assert_eq!(1, flush_buffer.snapshot_tracker.num_wal_periods());
@@ -640,9 +639,8 @@ async fn test_flush_buffer_contents() {
     // if it has wal periods
     assert!(flush_buffer.wal_buffer.is_empty());
 
-    let (wal_contents, _, maybe_snapshot) = flush_buffer
-        .flush_buffer_into_contents_and_responses(true)
-        .await;
+    let (wal_contents, _, maybe_snapshot) =
+        flush_buffer.flush_buffer_into_contents_and_responses(true, permit());
 
     assert_eq!(1, wal_contents.ops.len());
     assert!(matches!(wal_contents.ops.first().unwrap(), WalOp::Noop(_)));
@@ -1101,13 +1099,16 @@ fn small_wal(config: WalConfig) -> WalObjectStore {
 
 /// Delegates to `inner`. A `put_opts` to `only_path`, or to any path when
 /// `only_path` is `None`, notifies `started` and then waits for `open` before
-/// it writes.
+/// it writes. With `delete_gate`, each delete takes one permit of it for good,
+/// so deletes wait until the test adds permits.
 #[derive(Debug)]
 struct GatedPut {
     inner: Arc<dyn ObjectStore>,
     started: Notify,
     open: Notify,
     only_path: Option<Path>,
+    delete_gate: Option<Semaphore>,
+    deletes_started: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Display for GatedPut {
@@ -1145,6 +1146,11 @@ impl ObjectStore for GatedPut {
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &::object_store::path::Path) -> ::object_store::Result<()> {
+        if let Some(gate) = &self.delete_gate {
+            self.deletes_started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gate.acquire().await.unwrap().forget();
+        }
         self.inner.delete(location).await
     }
     fn list(
@@ -1207,6 +1213,8 @@ async fn forced_flush_waits_for_an_earlier_flush() {
         started: Notify::new(),
         open: Notify::new(),
         only_path: Some(wal_path("my_host", WalFileSequenceNumber::new(1))),
+        delete_gate: None,
+        deletes_started: Default::default(),
     });
     let notifier = Arc::new(TestNotifier::default());
     let wal = Arc::new(gated_wal(Arc::clone(&gate) as _, Arc::clone(&notifier)));
@@ -1266,6 +1274,164 @@ async fn forced_flush_waits_for_an_earlier_flush() {
     drop(permit);
 }
 
+/// The cleanup of a snapshot deletes old WAL files and can take minutes. Writes
+/// and flushes must go on in that time, also when a forced or a normal snapshot
+/// is due. That snapshot runs after the cleanup and covers every WAL file since
+/// the last one.
+#[tokio::test]
+async fn a_slow_snapshot_cleanup_does_not_block_writes() {
+    let store = Arc::new(GatedPut {
+        inner: Arc::new(InMemory::new()),
+        started: Notify::new(),
+        open: Notify::new(),
+        // no put waits
+        only_path: Some(Path::from("none")),
+        delete_gate: Some(Semaphore::new(0)),
+        deletes_started: Default::default(),
+    });
+    let notifier = Arc::new(TestNotifier::default());
+    let wal = Arc::new(WalObjectStore::new_without_replay(
+        Arc::new(MockProvider::new(Time::from_timestamp_nanos(0))),
+        Arc::clone(&store) as _,
+        "my_host",
+        Arc::clone(&notifier) as _,
+        WalConfig {
+            // a normal snapshot is due at 3 WAL files, all of them at 6
+            snapshot_size: 2,
+            gen1_duration: Gen1Duration::new_1m(),
+            ..Default::default()
+        },
+        None,
+        None,
+        &[],
+        1,
+        CancellationToken::new(),
+    ));
+    // Write one op and flush it, as a client and the flush loop do.
+    let write_and_flush = async |n: i64, force: bool| {
+        let write = tokio::spawn({
+            let wal = Arc::clone(&wal);
+            async move { wal.write_ops(vec![small_write_op(n)]).await }
+        });
+        while wal.flush_buffer.lock().await.wal_buffer.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let snapshot = wal.flush_buffer(force).await;
+        write.await.unwrap().unwrap();
+        snapshot
+    };
+
+    write_and_flush(1, false).await;
+    write_and_flush(2, false).await;
+    let (done, details, permit) = write_and_flush(3, true).await.unwrap();
+    assert_eq!(done.await.unwrap(), details);
+    let cleanup = tokio::spawn({
+        let wal = Arc::clone(&wal);
+        async move { wal.cleanup_snapshot(details, permit).await }
+    });
+    while store
+        .deletes_started
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == 0
+    {
+        tokio::task::yield_now().await;
+    }
+
+    // The deletes hang now.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(write_and_flush(4, true).await.is_none());
+        for n in 5..=10 {
+            assert!(write_and_flush(n, false).await.is_none());
+        }
+        // Nothing to flush and no snapshot possible: no WAL file is written.
+        assert!(wal.flush_buffer(true).await.is_none());
+    })
+    .await
+    .expect("writes and flushes must not wait for the cleanup");
+    assert_eq!(notifier.notified_writes.lock().len(), 10);
+    assert!(!cleanup.is_finished());
+
+    store.delete_gate.as_ref().unwrap().add_permits(100);
+    cleanup.await.unwrap();
+    let (_, details, _permit) = write_and_flush(11, false)
+        .await
+        .expect("the snapshot runs as soon as the cleanup is done");
+    // The next sequence number, with no gap, and all files since the first snapshot.
+    assert_eq!(details.snapshot_sequence_number.as_u64(), 2);
+    assert_eq!(details.first_wal_sequence_number.as_u64(), 4);
+    assert_eq!(details.last_wal_sequence_number.as_u64(), 11);
+}
+
+/// The WAL files of a snapshot are deleted several at a time.
+#[tokio::test]
+async fn snapshot_cleanup_deletes_wal_files_concurrently() {
+    let store = Arc::new(GatedPut {
+        inner: Arc::new(InMemory::new()),
+        started: Notify::new(),
+        open: Notify::new(),
+        only_path: Some(Path::from("none")),
+        delete_gate: Some(Semaphore::new(0)),
+        deletes_started: Default::default(),
+    });
+    for n in 1..=50 {
+        store
+            .put(
+                &wal_path("my_host", WalFileSequenceNumber::new(n)),
+                PutPayload::from_static(b"boo"),
+            )
+            .await
+            .unwrap();
+    }
+    // keeps one snapshotted file
+    let wal = Arc::new(gated_wal(
+        Arc::clone(&store) as _,
+        Arc::new(TestNotifier::default()),
+    ));
+    let cleanup = tokio::spawn({
+        let wal = Arc::clone(&wal);
+        async move {
+            let details = SnapshotDetails {
+                snapshot_sequence_number: SnapshotSequenceNumber::new(1),
+                end_time_marker: 10,
+                first_wal_sequence_number: WalFileSequenceNumber::new(1),
+                last_wal_sequence_number: WalFileSequenceNumber::new(50),
+                forced: false,
+            };
+            let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+            wal.remove_snapshot_wal_files(details, permit).await
+        }
+    });
+    let started = || {
+        store
+            .deletes_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while started() < WAL_DELETE_CONCURRENCY {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deletes must run concurrently");
+    // no delete can finish, so no more than the limit have started
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(started(), WAL_DELETE_CONCURRENCY);
+    assert_eq!(wal.wal_remover.get_current_state(), (1, 50));
+
+    store.delete_gate.as_ref().unwrap().add_permits(100);
+    cleanup.await.unwrap();
+    assert_eq!(wal.wal_remover.get_current_state(), (49, 50));
+    let left = load_all_wal_file_paths(Arc::clone(&store) as _, "my_host".to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        left,
+        [49, 50].map(|n| wal_path("my_host", WalFileSequenceNumber::new(n)))
+    );
+}
+
 /// A flush whose PUT fails must not stop the next flush.
 #[tokio::test]
 async fn failed_flush_lets_the_next_flush_run() {
@@ -1281,6 +1447,8 @@ async fn failed_flush_lets_the_next_flush_run() {
         started: Notify::new(),
         open: Notify::new(),
         only_path: Some(first_path),
+        delete_gate: None,
+        deletes_started: Default::default(),
     });
     let notifier = Arc::new(TestNotifier::default());
     let wal = Arc::new(gated_wal(Arc::clone(&gate) as _, Arc::clone(&notifier)));
