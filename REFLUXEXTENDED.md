@@ -781,6 +781,13 @@ and a "server is starting" note. When the real server is ready it reclaims the
 **same listener socket** (`serve.rs:1834`), so the port never closes and the
 `:0`-assigned port never changes. TLS uses the same cert/key.
 
+`GET /ready` is the readiness endpoint for load balancers. It returns **503**
+during catalog load and WAL replay, and on a querier until the readiness gates
+(§6, §10) are open; then it returns **200**. Use `/health` for autohealing,
+because it stays 200 during replay. `/health` also returns 503 while the querier
+gates are closed. To probe `/ready` without a token, add it to the flag:
+`--disable-authz health,ping,metrics,ready`.
+
 ---
 
 ## 14. Build and runtime notes

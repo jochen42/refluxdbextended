@@ -8,6 +8,7 @@
 //! larger backlog. Binding the listener first and answering health probes
 //! with 200 keeps the supervisor away; every other request gets a 503
 //! with `Retry-After` so clients know the node exists but is not ready.
+//! That includes `/ready`, which load balancers use to withhold traffic.
 //!
 //! When `/metrics` is served without authorization, the probe serves it too,
 //! so startup progress gauges (table index sync, WAL replay) can be scraped
@@ -253,6 +254,13 @@ mod tests {
             );
             assert!(response.ends_with("OK"), "{path}: {response}");
         }
+
+        // `/ready` must not report a replaying node as able to serve
+        let response = request(addr, "GET /ready HTTP/1.1\r\nhost: x\r\n\r\n").await;
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{response}"
+        );
 
         // `/metrics` stays unavailable when it needs authorization
         let response = request(addr, "GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n").await;

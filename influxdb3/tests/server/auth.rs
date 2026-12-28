@@ -474,7 +474,12 @@ async fn disabled_auth_for_health_and_ping() {
 
 #[test_log::test(tokio::test)]
 async fn disabled_auth_test_exhaustive() {
-    let allowed_resources = ["health".to_owned(), "ping".to_owned(), "metrics".to_owned()];
+    let allowed_resources = [
+        "health".to_owned(),
+        "ping".to_owned(),
+        "metrics".to_owned(),
+        "ready".to_owned(),
+    ];
     let all_possible_disable_auth_resources =
         allowed_resources.iter().powerset().collect::<Vec<_>>();
 
@@ -487,6 +492,7 @@ async fn disabled_auth_test_exhaustive() {
         );
         all_paths.insert("ping", vec![all_paths::API_PING]);
         all_paths.insert("metrics", vec![all_paths::API_METRICS]);
+        all_paths.insert("ready", vec![all_paths::API_V3_READY]);
 
         let server = TestServer::configure()
             .with_auth()
@@ -774,8 +780,8 @@ async fn read_only_token_is_enforced() {
         .unwrap();
     assert_eq!(delete_token.status(), StatusCode::FORBIDDEN);
 
-    // Health and ping stay open to any valid token.
-    for path in ["/health", "/ping"] {
+    // Health, ready and ping stay open to any valid token.
+    for path in ["/health", "/ready", "/ping"] {
         let r = client
             .get(format!("{base}{path}"))
             .bearer_auth(&ro_foo)

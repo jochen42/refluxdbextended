@@ -1071,7 +1071,7 @@ impl EndpointPolicy {
     }
 }
 
-/// Gates query readiness reported via `/health`. Holds zero or more gate flags;
+/// Gates query readiness reported via `/ready` and `/health`. Holds zero or more gate flags;
 /// the probe is ready only once **all** of them are set. An empty probe (the
 /// default) is always ready.
 ///
@@ -1079,7 +1079,7 @@ impl EndpointPolicy {
 /// built with one gate per async startup condition — the ref-validator's first
 /// sweep (evicts compaction-deleted phantom refs → no 404s) and the inventory
 /// poller's first tick (folds the live inventory → no empty results during the
-/// cold-load window). Until every gate flips, `/health` returns 503 so the load
+/// cold-load window). Until every gate flips, both return 503 so the load
 /// balancer keeps the backend out of rotation. Liveness is unaffected — the
 /// startup probe already answered probes during replay, and these gates flip
 /// within seconds, well inside MIG autohealing's startup grace.
@@ -1419,6 +1419,18 @@ impl HttpApi {
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(bytes_to_response_body(response_body.to_string()))?)
+    }
+
+    /// Readiness for load balancers: 200 only when this node can serve requests.
+    ///
+    /// The startup probe answers 503 here until catalog load and WAL replay are
+    /// done, then the readiness gates decide. `/health` answers 200 during replay
+    /// so that a supervisor does not kill the node.
+    ///
+    /// Today `/health` also reports the gates, because existing load balancer
+    /// checks use it. The two handlers can diverge once those checks use `/ready`.
+    fn ready(&self) -> Result<Response> {
+        self.health()
     }
 
     fn ping(&self) -> Result<Response> {
@@ -3012,6 +3024,7 @@ fn route_requires_admin(method: &Method, path: &str) -> bool {
             | all_paths::API_V1_QUERY
             | all_paths::API_V3_HEALTH
             | all_paths::API_V1_HEALTH
+            | all_paths::API_V3_READY
             | all_paths::API_PING
             | all_paths::API_METRICS
     ) || (method == Method::GET && path == all_paths::API_V3_CONFIGURE_DATABASE);
@@ -3096,7 +3109,7 @@ async fn perform_routing(
             .unwrap());
     }
 
-    // Everything except data-plane routes (writes, queries, health, ping, metrics) is
+    // Everything except data-plane routes (writes, queries, health, ready, ping, metrics) is
     // operator-level and needs an admin token. Data-plane handlers check per-database grants
     // themselves, because the database is only known after parsing the request. The first
     // admin token is created without a token, so that bootstrap path is exempt.
@@ -3168,6 +3181,7 @@ async fn perform_routing(
             }
         }
         (Method::GET, all_paths::API_V3_HEALTH | all_paths::API_V1_HEALTH) => http_server.health(),
+        (Method::GET, all_paths::API_V3_READY) => http_server.ready(),
         (Method::GET | Method::POST, all_paths::API_PING) => http_server.ping(),
         (Method::GET, all_paths::API_METRICS) => http_server.handle_metrics(),
         (Method::GET | Method::POST, all_paths::API_DEBUG_PPROF_HEAP) => {
